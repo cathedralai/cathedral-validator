@@ -1227,6 +1227,8 @@ class SignedReleaseUpdater:
 
         if self.journal_bridge is not None:
             self.journal_bridge.prepare_bootstrap_journal()
+            # As on the direct path: an existing journal must be idle.
+            self._require_idle_journal()
             return
 
         if (

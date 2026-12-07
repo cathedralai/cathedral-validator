@@ -788,7 +788,9 @@ def test_container_journal_bridge_end_to_end_bootstrap_update_reconcile(
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
     try:
-        bridge = container_update.ContainerJournalBridge(socket_path, timeout_seconds=5.0)
+        bridge = container_update.ContainerJournalBridge(
+            socket_path, timeout_seconds=5.0
+        )
         # Positive control: identity FD transferred over SCM_RIGHTS validates cleanly
         id_fd = bridge.open_identity()
         try:
@@ -826,7 +828,9 @@ def test_container_journal_bridge_end_to_end_bootstrap_update_reconcile(
         payloads = {"metadata": first_metadata, "archive": first_archive}
 
         def fetcher(url: str, _maximum: int) -> bytes:
-            return payloads["metadata"] if url.endswith(".json") else payloads["archive"]
+            return (
+                payloads["metadata"] if url.endswith(".json") else payloads["archive"]
+            )
 
         updater = SignedReleaseUpdater(
             install_root=install,
@@ -908,3 +912,115 @@ def test_container_journal_bridge_end_to_end_bootstrap_update_reconcile(
         if instance.control is not None:
             instance.control.close()
 
+
+def _lock_dirs(tmp_path: Path) -> tuple[Path, Path]:
+    source = tmp_path / "secrets"
+    dest = tmp_path / "wallet" / "hotkeys"
+    source.mkdir(mode=0o755)
+    dest.mkdir(parents=True, mode=0o755)
+    os.chmod(source, 0o755)
+    os.chmod(dest, 0o755)
+    return source, dest
+
+
+def test_hotkey_lock_seals_a_plain_secrets_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source, dest = _lock_dirs(tmp_path)
+    chowned: list[tuple[Path, int, int]] = []
+    monkeypatch.setattr(
+        supervisor.os, "chown", lambda path, uid, gid: chowned.append((path, uid, gid))
+    )
+
+    supervisor._lock_hotkey_directories(
+        source_parent=source, dest_parent=dest, validator_uid=910, validator_gid=65534
+    )
+
+    assert stat.S_IMODE(source.stat().st_mode) == 0o700
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o700
+    assert chowned == [(dest, 910, 65534), (source, 0, 0)]
+
+
+def test_hotkey_lock_leaves_a_mounted_secrets_directory_alone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # An operator who mounts a host directory at /run/secrets keeps its host
+    # permissions: changing them would change the host's wallet directory.
+    source, dest = _lock_dirs(tmp_path)
+    chowned: list[Path] = []
+    monkeypatch.setattr(
+        supervisor.os, "chown", lambda path, _uid, _gid: chowned.append(path)
+    )
+    monkeypatch.setattr(
+        supervisor.os.path, "ismount", lambda path: Path(path) == source
+    )
+
+    supervisor._lock_hotkey_directories(
+        source_parent=source, dest_parent=dest, validator_uid=910, validator_gid=65534
+    )
+
+    assert stat.S_IMODE(source.stat().st_mode) == 0o755
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o700
+    assert chowned == [dest]
+    assert "is a mounted directory" in capsys.readouterr().out
+
+
+def test_hotkey_lock_survives_a_read_only_secrets_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source, dest = _lock_dirs(tmp_path)
+
+    def chown(path: Path, uid: int, gid: int) -> None:
+        if Path(path) == source:
+            raise OSError(30, "Read-only file system")
+
+    monkeypatch.setattr(supervisor.os, "chown", chown)
+
+    supervisor._lock_hotkey_directories(
+        source_parent=source, dest_parent=dest, validator_uid=910, validator_gid=65534
+    )
+
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o700
+    assert "left unchanged (Read-only file system)" in capsys.readouterr().out
+
+
+def test_bridge_bootstrap_refuses_an_existing_journal_that_is_not_idle(
+    tmp_path: Path,
+) -> None:
+    calls: list[str] = []
+    journal = tmp_path / "state.json"
+    journal.write_text(
+        json.dumps(
+            {
+                "schema": "cathedral_direct_validator_state_v1",
+                "pending": {"phase": "submitted"},
+                "last_attempt": None,
+            }
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    os.chmod(journal, 0o600)
+
+    class Bridge:
+        def prepare_bootstrap_journal(self) -> None:
+            calls.append("prepare")
+
+        def open_journal(self) -> int:
+            calls.append("open")
+            return os.open(journal, os.O_RDONLY)
+
+    updater = SignedReleaseUpdater(
+        install_root=tmp_path / "releases",
+        state_root=tmp_path / "update",
+        expected_hotkey="5BridgeIdle",
+        journal_scope_root=tmp_path / "scope",
+        expected_uid=os.geteuid(),
+        journal_bridge=Bridge(),
+    )
+
+    with pytest.raises(UpdateRefused, match="unresolved or ambiguous"):
+        updater._prepare_bootstrap_journal(
+            validator_uid=os.geteuid(), validator_gid=os.getegid()
+        )
+    assert calls == ["prepare", "open"]

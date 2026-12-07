@@ -80,9 +80,16 @@ docker run -d --name cathedral-validator --restart unless-stopped \
 Mount only the hotkey file and the SN94 policy, downloaded once with
 `curl -fsSL -o /root/sn94-snp-policy.json https://raw.githubusercontent.com/cathedralai/cathedral-validator/main/deploy/validator-update/sn94-snp-policy.json`.
 The image refuses to start without the policy. CHOWN, FOWNER, and
-DAC_OVERRIDE are required so the signed updater can create the validator-owned
-journal. DAC_READ_SEARCH lets PID1 copy the mounted hotkey. Never mount a
-coldkey.
+DAC_OVERRIDE are required so PID1 can create the validator-owned journal and
+hand the release and update trees to the updater. DAC_READ_SEARCH lets PID1
+copy the mounted hotkey. Never mount a coldkey.
+The signed updater runs as its own user, `cathedral-updater` (uid 911), with
+no capabilities, and cannot read the hotkey. At every start PID1 makes
+`releases` and `update` on the state volume owned by that user, so a volume
+from an older image needs no manual step. To go back to an image from before
+this change, first make those two trees root-owned again (the older image
+expects that):
+`docker run --rm -v cathedral-state:/v --entrypoint chown <older image> -R 0:0 /v/releases /v/update`.
 Never run this container and a systemd unit against the same hotkey.
 Never delete the `cathedral-state` volume. Status and recovery:
 

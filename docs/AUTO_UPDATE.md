@@ -562,7 +562,9 @@ Docker-socket access.
 The updater has no access to the hotkey. The root updater verifies and switches
 files. The unprivileged validator service alone receives the hotkey through a
 systemd credential, or through the container supervisor's 0400 tmpfs copy, and
-signs its own weights.
+signs its own weights. In the container the updater runs as its own
+unprivileged user, `cathedral-updater`, with no capabilities; PID1 opens the
+validator's journal and cycle lock for it over the control socket.
 
 The root-owned updater environment contains only the updater and its exact
 cryptographic dependency closure. It does not install Bittensor, NumPy, or the

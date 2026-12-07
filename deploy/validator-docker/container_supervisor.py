@@ -332,12 +332,34 @@ def _lock_hotkey_directories(
     validator_uid: int,
     validator_gid: int,
 ) -> None:
-    """Seal /run/secrets to root-only 0700 and the hotkey dest dir to validator 0700."""
+    """Make the hotkey copy's directory validator-only, and /run/secrets root-only.
 
-    os.chown(source_parent, 0, 0)
-    os.chmod(source_parent, 0o700)
+    /run/secrets is changed only when it is a plain directory inside the
+    container (the documented single-file mount). When an operator mounts a
+    host directory there, its permissions belong to the host and are left
+    alone; a read-only root is left alone too. The validator's own copy is
+    always 0400 in a 0700 validator-owned directory.
+    """
+
     os.chown(dest_parent, validator_uid, validator_gid)
     os.chmod(dest_parent, 0o700)
+    if os.path.ismount(source_parent):
+        print(
+            "CATHEDRAL_VALIDATOR_SUPERVISOR_NOTICE "
+            f"{source_parent} is a mounted directory, so its permissions are "
+            "left unchanged; mount only the hotkey file at /run/secrets/hotkey",
+            flush=True,
+        )
+        return
+    try:
+        os.chown(source_parent, 0, 0)
+        os.chmod(source_parent, 0o700)
+    except OSError as exc:
+        print(
+            "CATHEDRAL_VALIDATOR_SUPERVISOR_NOTICE "
+            f"{source_parent} permissions were left unchanged ({exc.strerror})",
+            flush=True,
+        )
 
 
 class Supervisor:
@@ -460,6 +482,11 @@ class Supervisor:
                 raise SupervisorRefused(
                     "bootstrap journal or cycle lock is not owner-only"
                 )
+        directory = os.open(parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
     def _open_validator_journal_fd(self) -> int:
         uid, _gid = self.validator_uid_gid()
@@ -500,7 +527,9 @@ class Supervisor:
         except SupervisorRefused:
             raise
         except OSError as exc:
-            raise SupervisorRefused("direct validator cycle lock is unavailable") from exc
+            raise SupervisorRefused(
+                "direct validator cycle lock is unavailable"
+            ) from exc
         try:
             lock_meta = os.fstat(fd)
             if (
@@ -532,7 +561,9 @@ class Supervisor:
                 or stat.S_IMODE(meta.st_mode) & 0o077
                 or not 1 <= meta.st_size <= 4096
             ):
-                raise SupervisorRefused("validator identity file is not root-controlled")
+                raise SupervisorRefused(
+                    "validator identity file is not root-controlled"
+                )
             return fd
         except Exception:
             os.close(fd)

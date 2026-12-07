@@ -58,14 +58,10 @@ def _control_rpc(
                 256, socket.CMSG_SPACE(received_fds.itemsize)
             )
             for cmsg_level, cmsg_type, cmsg_data in ancdata:
-                if (
-                    cmsg_level == socket.SOL_SOCKET
-                    and cmsg_type == socket.SCM_RIGHTS
-                ):
+                if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
                     received_fds.frombytes(
                         cmsg_data[
-                            : len(cmsg_data)
-                            - (len(cmsg_data) % received_fds.itemsize)
+                            : len(cmsg_data) - (len(cmsg_data) % received_fds.itemsize)
                         ]
                     )
             reply = data
@@ -77,9 +73,7 @@ def _control_rpc(
                     raise UpdateRefused("container service control closed")
                 reply += chunk
                 if len(reply) > 256:
-                    raise UpdateRefused(
-                        "container service control reply is too large"
-                    )
+                    raise UpdateRefused("container service control reply is too large")
     except UpdateRefused:
         for fd in received_fds:
             os.close(fd)
