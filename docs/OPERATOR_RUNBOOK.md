@@ -284,6 +284,19 @@ measurement while MRTD stays fixed, so under enforce a miner who patches their
 guest earns zero until the new value is listed. Without the env file nothing
 changes.
 
+Bootstraps that carry `sn94-tdx-measurement-policy.json` ship a shadow policy
+with an empty list. Guided setup installs it, and the env file that names it,
+only when `/etc/cathedral-validator/tdx-measurement-policy.json` does not exist
+yet; it never replaces or switches on a policy you installed yourself. The
+Docker image uses it when no policy is mounted at
+`/etc/cathedral/tdx-measurement-policy.json`. In shadow mode it pays exactly as
+with no policy and only adds `evidence_summary.tdx_measurement` to each cycle.
+
+To run an `enforce` policy in shadow mode on one host without editing the
+file, set `CATHEDRAL_TDX_MEASUREMENT_MODE_OVERRIDE=shadow` (a drop-in or the
+env file) and restart. The startup line then shows `mode_override` and
+`policy_file_mode`. Any other value stops the validator at start.
+
 
 ## Optional: scoped INFRA handling
 

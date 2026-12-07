@@ -419,6 +419,40 @@ def _existing_matches(path: Path, body: bytes, *, mode: int, gid: int) -> bool:
     return True
 
 
+def _holds_exactly(path: Path, body: bytes) -> bool:
+    """True only for a regular, root-owned file whose bytes equal ``body``.
+
+    Never raises: an operator's own file, a symlink or an unreadable file is
+    simply not the shipped copy.
+    """
+
+    try:
+        descriptor = os.open(
+            path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        )
+    except OSError:
+        return False
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != ROOT_UID:
+            return False
+        if metadata.st_size != len(body):
+            return False
+        chunks = []
+        remaining = len(body) + 1
+        while remaining > 0:
+            chunk = os.read(descriptor, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks) == body
+    except OSError:
+        return False
+    finally:
+        os.close(descriptor)
+
+
 def _install_once(path: Path, body: bytes, *, mode: int, gid: int) -> None:
     if _existing_matches(path, body, mode=mode, gid=gid):
         return
@@ -811,10 +845,15 @@ def configure(
         _install_once(path, body, mode=mode, gid=gid)
     # Install the bundled TDX shadow policy only when no operator TDX policy
     # exists yet, so reviewed operator lists are never overwritten on rerun.
+    # The env file that turns a policy on is written only next to the shipped
+    # shadow policy: an operator's own policy file that is not switched on
+    # today stays off.
     if tdx_policy_body is not None:
         if not os.path.lexists(TDX_POLICY_DEST):
             _install_once(TDX_POLICY_DEST, tdx_policy_body, mode=0o440, gid=service_gid)
-        if not os.path.lexists(TDX_ENV_DEST):
+        if not os.path.lexists(TDX_ENV_DEST) and _holds_exactly(
+            TDX_POLICY_DEST, tdx_policy_body
+        ):
             tdx_env = (
                 f"CATHEDRAL_TDX_MEASUREMENT_POLICY={TDX_POLICY_DEST}\n"
             ).encode("ascii")

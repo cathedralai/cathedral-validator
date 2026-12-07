@@ -583,7 +583,9 @@ def test_setup_installs_shipped_tdx_shadow_policy_without_clobbering_existing(
     first_dir = tmp_path / "fresh"
     first_dir.mkdir()
     hotkey, _policy_path = _setup_paths(monkeypatch, first_dir)
-    monkeypatch.setattr(setup, "TDX_POLICY_DEST", setup.ETC / "tdx-measurement-policy.json")
+    monkeypatch.setattr(
+        setup, "TDX_POLICY_DEST", setup.ETC / "tdx-measurement-policy.json"
+    )
     monkeypatch.setattr(setup, "TDX_ENV_DEST", setup.ETC / "direct-tdx-measurement.env")
     _write(setup.EXAMPLES / setup.SHIPPED_SNP_POLICY_NAME, _policy(), 0o644)
     shipped_tdx = (
@@ -606,7 +608,9 @@ def test_setup_installs_shipped_tdx_shadow_policy_without_clobbering_existing(
     second_dir = tmp_path / "existing"
     second_dir.mkdir()
     hotkey2, _policy_path2 = _setup_paths(monkeypatch, second_dir)
-    monkeypatch.setattr(setup, "TDX_POLICY_DEST", setup.ETC / "tdx-measurement-policy.json")
+    monkeypatch.setattr(
+        setup, "TDX_POLICY_DEST", setup.ETC / "tdx-measurement-policy.json"
+    )
     monkeypatch.setattr(setup, "TDX_ENV_DEST", setup.ETC / "direct-tdx-measurement.env")
     _write(setup.EXAMPLES / setup.SHIPPED_SNP_POLICY_NAME, _policy(), 0o644)
     _write(setup.EXAMPLES / setup.SHIPPED_TDX_POLICY_NAME, shipped_tdx, 0o644)
@@ -623,6 +627,9 @@ def test_setup_installs_shipped_tdx_shadow_policy_without_clobbering_existing(
         runner=_setup_runner([]),
     )
     assert setup.TDX_POLICY_DEST.read_bytes() == custom
+    # The operator's own policy was not switched on before, so setup does not
+    # switch it on: no env file appears next to it.
+    assert not setup.TDX_ENV_DEST.exists()
 
 
 def _policy_with(**extra: object) -> bytes:
