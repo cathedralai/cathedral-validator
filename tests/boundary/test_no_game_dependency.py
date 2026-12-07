@@ -116,12 +116,12 @@ def test_the_only_lazy_game_edges_are_the_two_known_publisher_call_sites():
     # Line numbers move whenever app.py is re-mirrored from upstream; the invariant is
     # the SET: exactly these two lazy call sites, both game.arena, both inside
     # scaffold/publisher/app.py. Updated after strict startup added finite-float
-    # checks, storage-source enforcement, and production pinning (3787 -> 3939 -> 4026 after the bounded publisher caches,
-    # 4234 -> 4386 -> 4473); the count
+    # checks, storage-source enforcement, and production pinning (3787 -> 3939 -> 4026 after the bounded publisher caches, -> 4057 after bounded request bodies,
+    # 4234 -> 4386 -> 4473 -> 4504); the count
     # and identity are unchanged, which is what this test protects.
     assert edges == {
-        ("scaffold/publisher/app.py", 4026, "game.arena"),
-        ("scaffold/publisher/app.py", 4473, "game.arena"),
+        ("scaffold/publisher/app.py", 4057, "game.arena"),
+        ("scaffold/publisher/app.py", 4504, "game.arena"),
     }, f"the set of SAT-lane import sites changed: {sorted(edges)}"
 
 
