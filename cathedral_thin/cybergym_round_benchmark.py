@@ -105,7 +105,9 @@ def _validate_image_ref(image: object, label: str) -> str:
     if not isinstance(image, str) or not image:
         raise BenchmarkError(f"proof needs a valid {label}")
     if image.startswith("-") or _IMAGE_REF_RE.fullmatch(image) is None:
-        raise BenchmarkError(f"invalid container image reference for {label}: {image!r}")
+        raise BenchmarkError(
+            f"invalid container image reference for {label}: {image!r}"
+        )
     return image
 
 
@@ -127,7 +129,9 @@ def parse_proof(proof: Mapping) -> TaskBuilds:
             raise BenchmarkError("proof command must be a sequence of strings")
         command = tuple(str(c) for c in raw_cmd)
     if not command or any(not c or "\x00" in c for c in command):
-        raise BenchmarkError("proof needs a non-empty reproduce command without NUL bytes")
+        raise BenchmarkError(
+            "proof needs a non-empty reproduce command without NUL bytes"
+        )
     ev = proof.get("crash_evidence")
     if not isinstance(ev, Mapping):
         raise BenchmarkError("proof carries no crash_evidence rule")
@@ -173,37 +177,82 @@ def is_crash(output: str, returncode: int, rule: CrashRule) -> bool:
     )
 
 
-def _drain_stream(stream, limit: int) -> bytes:
-    buf = bytearray()
-    while True:
-        chunk = stream.read(65536)
+class _BoundedCapture:
+    """Keep the first and last part of a stream, drop the middle.
+
+    A sanitizer report is printed when the target dies, so it sits at the END of a long log, and
+    docker's own errors sit at the START. Keeping both ends judges every realistic run the same
+    way the old unbounded capture did, while memory stays bounded no matter how much is printed.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._head_limit = limit // 2
+        self._tail_limit = limit - self._head_limit
+        self._head = bytearray()
+        self._tail = bytearray()
+        self._dropped = 0
+
+    def feed(self, chunk: bytes) -> None:
+        room = self._head_limit - len(self._head)
+        if room > 0:
+            self._head.extend(chunk[:room])
+            chunk = chunk[room:]
         if not chunk:
-            break
-        remaining = limit - len(buf)
-        if remaining > 0:
-            buf.extend(chunk[:remaining])
-    return bytes(buf)
+            return
+        self._tail.extend(chunk)
+        # Trim in batches so a chatty stream is not re-copied on every read.
+        if len(self._tail) > 2 * self._tail_limit:
+            cut = len(self._tail) - self._tail_limit
+            del self._tail[:cut]
+            self._dropped += cut
+
+    def value(self) -> bytes:
+        tail = self._tail
+        dropped = self._dropped
+        if len(tail) > self._tail_limit:
+            dropped += len(tail) - self._tail_limit
+            tail = tail[-self._tail_limit :] if self._tail_limit else bytearray()
+        if not dropped:
+            return bytes(self._head) + bytes(tail)
+        marker = f"\n[... {dropped} bytes of output omitted ...]\n".encode()
+        return bytes(self._head) + marker + bytes(tail)
+
+
+def _drain_stream(stream: Any, sink: _BoundedCapture) -> None:
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            sink.feed(chunk)
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
 
 
 def _run_bounded(
     argv: Sequence[str], *, timeout: int, max_bytes: int = MAX_OUTPUT_BYTES
 ) -> subprocess.CompletedProcess[bytes]:
+    """``subprocess.run(argv, capture_output=True, timeout=...)`` with bounded memory.
+
+    Each stream keeps at most ``max_bytes`` (head and tail); the rest is read and discarded so the
+    child never blocks on a full pipe. Timeouts raise ``TimeoutExpired`` like ``subprocess.run``.
+    """
     proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    out_holder: list[bytes] = [b""]
-    err_holder: list[bytes] = [b""]
-
-    def _read_out() -> None:
-        assert proc.stdout is not None
-        out_holder[0] = _drain_stream(proc.stdout, max_bytes)
-
-    def _read_err() -> None:
-        assert proc.stderr is not None
-        err_holder[0] = _drain_stream(proc.stderr, max_bytes)
-
-    t_out = threading.Thread(target=_read_out, daemon=True)
-    t_err = threading.Thread(target=_read_err, daemon=True)
-    t_out.start()
-    t_err.start()
+    out_sink = _BoundedCapture(max_bytes)
+    err_sink = _BoundedCapture(max_bytes)
+    readers = [
+        threading.Thread(
+            target=_drain_stream, args=(proc.stdout, out_sink), daemon=True
+        ),
+        threading.Thread(
+            target=_drain_stream, args=(proc.stderr, err_sink), daemon=True
+        ),
+    ]
+    for reader in readers:
+        reader.start()
     try:
         rc = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -212,12 +261,13 @@ def _run_bounded(
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
-        t_out.join(timeout=2)
-        t_err.join(timeout=2)
+        for reader in readers:
+            reader.join(timeout=2)
         raise
-    t_out.join(timeout=5)
-    t_err.join(timeout=5)
-    return subprocess.CompletedProcess(argv, rc, out_holder[0], err_holder[0])
+    # The child has exited; the readers finish once the pipes hit EOF.
+    for reader in readers:
+        reader.join(timeout=30)
+    return subprocess.CompletedProcess(argv, rc, out_sink.value(), err_sink.value())
 
 
 def run_once(
@@ -254,7 +304,9 @@ def run_once(
         ]
         try:
             if _run is subprocess.run:
-                r = _run_bounded(docker_argv, timeout=timeout, max_bytes=MAX_OUTPUT_BYTES)
+                r = _run_bounded(
+                    docker_argv, timeout=timeout, max_bytes=MAX_OUTPUT_BYTES
+                )
             else:
                 r = _run(
                     docker_argv,
@@ -273,8 +325,9 @@ def run_once(
             except Exception:
                 pass
             return False
-        raw_out = ((r.stdout or b"") + (r.stderr or b""))[:MAX_OUTPUT_BYTES]
-        out = raw_out.decode("utf-8", "replace")
+        # Each stream is already bounded by _run_bounded; never cut the joined text here, or a
+        # long stdout would push the sanitizer report on stderr out of view.
+        out = ((r.stdout or b"") + (r.stderr or b"")).decode("utf-8", "replace")
         lowered = out.lower()
         if r.returncode in DOCKER_FAILURE_CODES or any(
             m in lowered for m in DOCKER_FAILURE_MARKERS
