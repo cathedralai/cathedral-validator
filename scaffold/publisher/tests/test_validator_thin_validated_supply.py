@@ -1686,17 +1686,17 @@ def test_reviewed_uid30_signer_accepts_only_bounded_canonical_descendants(
     assert storage_reads == [
         (
             "Uids",
-            [39, validator_thin.SN39_UID30_LAUNCH_VALIDATOR_HOTKEY],
+            [94, validator_thin.SN39_UID30_LAUNCH_VALIDATOR_HOTKEY],
             latest_hash,
         ),
         (
             "Keys",
-            [39, validator_thin.SN39_UID30_LAUNCH_VALIDATOR_UID],
+            [94, validator_thin.SN39_UID30_LAUNCH_VALIDATOR_UID],
             latest_hash,
         ),
         (
             "Uids",
-            [39, validator_thin.SN39_UID30_LAUNCH_MINER_HOTKEY],
+            [94, validator_thin.SN39_UID30_LAUNCH_MINER_HOTKEY],
             latest_hash,
         ),
         ("Keys", [94, target_uid], latest_hash),
