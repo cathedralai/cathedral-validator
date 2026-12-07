@@ -820,7 +820,9 @@ def configure(
         try:
             tdx_doc = json.loads(tdx_policy_body.decode("ascii"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise SetupRefused("shipped SN94 TDX measurement policy is not valid JSON") from exc
+            raise SetupRefused(
+                "shipped SN94 TDX measurement policy is not valid JSON"
+            ) from exc
         if (
             not isinstance(tdx_doc, dict)
             or set(tdx_doc) != {"schema", "mode", "allowed_measurements"}
@@ -854,9 +856,9 @@ def configure(
         if not os.path.lexists(TDX_ENV_DEST) and _holds_exactly(
             TDX_POLICY_DEST, tdx_policy_body
         ):
-            tdx_env = (
-                f"CATHEDRAL_TDX_MEASUREMENT_POLICY={TDX_POLICY_DEST}\n"
-            ).encode("ascii")
+            tdx_env = (f"CATHEDRAL_TDX_MEASUREMENT_POLICY={TDX_POLICY_DEST}\n").encode(
+                "ascii"
+            )
             _install_once(TDX_ENV_DEST, tdx_env, mode=0o600, gid=ROOT_GID)
 
     if requires_first_install:
