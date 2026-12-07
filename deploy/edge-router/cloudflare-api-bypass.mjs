@@ -6,15 +6,13 @@ const DEFAULT_HOST = "api.cathedral.computer";
 const RULE_DESCRIPTION = "Cathedral API edge hot-path bypass";
 
 export function apiHotPathExpression(host = DEFAULT_HOST) {
-  return `(http.host eq "${host}" and (` +
+  return `(http.host eq "${host}" and http.request.method in {"GET" "HEAD" "OPTIONS"} and (` +
     `starts_with(http.request.uri.path, "/health") or ` +
     `http.request.uri.path eq "/.well-known/cathedral-jwks.json" or ` +
     `starts_with(http.request.uri.path, "/v1/synthetic-boolean/") or ` +
-    `starts_with(http.request.uri.path, "/v1/agents/submit") or ` +
     `starts_with(http.request.uri.path, "/v1/leaderboard/") or ` +
     `starts_with(http.request.uri.path, "/v1/validator/weights/next") or ` +
     `starts_with(http.request.uri.path, "/api/cathedral/v1/synthetic-boolean/") or ` +
-    `starts_with(http.request.uri.path, "/api/cathedral/v1/agents/submit") or ` +
     `starts_with(http.request.uri.path, "/api/cathedral/v1/leaderboard/") or ` +
     `starts_with(http.request.uri.path, "/api/cathedral/v1/validator/weights/next")` +
   `))`;

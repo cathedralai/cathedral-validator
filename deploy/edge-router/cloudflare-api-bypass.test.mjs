@@ -6,10 +6,11 @@ import {
 
 const expression = apiHotPathExpression();
 assert.match(expression, /http\.host eq "api\.cathedral\.computer"/);
+assert.match(expression, /http\.request\.method in \{"GET" "HEAD" "OPTIONS"\}/);
 assert.match(expression, /starts_with\(http\.request\.uri\.path, "\/v1\/synthetic-boolean\/"\)/);
-assert.match(expression, /starts_with\(http\.request\.uri\.path, "\/v1\/agents\/submit"\)/);
 assert.match(expression, /starts_with\(http\.request\.uri\.path, "\/api\/cathedral\/v1\/synthetic-boolean\/"\)/);
-assert.match(expression, /starts_with\(http\.request\.uri\.path, "\/api\/cathedral\/v1\/agents\/submit"\)/);
+assert.doesNotMatch(expression, /\/v1\/agents\/submit/);
+assert.doesNotMatch(expression, /\/api\/cathedral\/v1\/agents\/submit/);
 assert.doesNotMatch(expression, /starts_with\(http\.request\.uri\.path, "\/api\/cathedral\/v1\/"\)/);
 
 const rule = bypassRule();

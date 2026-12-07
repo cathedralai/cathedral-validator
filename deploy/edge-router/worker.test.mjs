@@ -421,4 +421,69 @@ assert.match(await cacheBust.text(), /unsupported_cache_query_param/);
   }
 }
 
+// VC-015: security headers, no wildcard CORS on submit/authenticated routes, sanitized 504s
+{
+  const originalFetch = globalThis.fetch;
+  try {
+    // Public read keeps wildcard CORS and gains security headers (positive control)
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+    });
+    const publicHealth = await handleRequest(
+      new Request("https://api.cathedral.computer/health/ready"),
+      { READ_ORIGIN: "https://read-origin.example" },
+    );
+    assert.equal(publicHealth.status, 200);
+    assert.equal(publicHealth.headers.get("X-Content-Type-Options"), "nosniff");
+    assert.match(publicHealth.headers.get("Strict-Transport-Security"), /max-age=31536000/);
+    assert.equal(publicHealth.headers.get("Access-Control-Allow-Origin"), "*");
+
+    // Authenticated / submit responses must NOT get wildcard CORS stamped on them
+    const submitResp = await handleRequest(
+      new Request("https://api.cathedral.computer/v1/agents/submit", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "X-Cathedral-Signature": "sig-123",
+        },
+        body: "card_id=synthetic_boolean_v1",
+      }),
+      { SUBMIT_ORIGIN: "https://submit-origin.example" },
+    );
+    assert.equal(submitResp.status, 200);
+    assert.equal(submitResp.headers.get("X-Content-Type-Options"), "nosniff");
+    assert.match(submitResp.headers.get("Strict-Transport-Security"), /max-age=31536000/);
+    assert.equal(submitResp.headers.get("Access-Control-Allow-Origin"), null);
+
+    // 504 origin errors must NOT leak raw internal error messages
+    globalThis.fetch = async () => {
+      throw new Error("internal railway host secret-internal.railway.internal refused");
+    };
+    const errResp = await handleRequest(
+      new Request("https://api.cathedral.computer/v1/agents/submit", {
+        method: "POST",
+        body: "card_id=synthetic_boolean_v1",
+      }),
+      { SUBMIT_ORIGIN: "https://submit-origin.example" },
+    );
+    assert.equal(errResp.status, 504);
+    assert.equal(errResp.headers.get("X-Content-Type-Options"), "nosniff");
+    assert.match(errResp.headers.get("Strict-Transport-Security"), /max-age=31536000/);
+    const errBody = await errResp.json();
+    assert.deepEqual(errBody, { error: "submit_origin_unavailable" });
+    assert.equal(errBody.detail, undefined);
+
+    // 404 route also sets security headers
+    const notFound = await handleRequest(
+      new Request("https://api.cathedral.computer/v1/unknown"),
+    );
+    assert.equal(notFound.status, 404);
+    assert.equal(notFound.headers.get("X-Content-Type-Options"), "nosniff");
+    assert.match(notFound.headers.get("Strict-Transport-Security"), /max-age=31536000/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
 console.log("edge-router worker tests passed");
