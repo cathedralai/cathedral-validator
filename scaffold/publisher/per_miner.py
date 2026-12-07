@@ -267,7 +267,13 @@ def _seed_secret_fingerprint() -> str:
 # Per-miner instance set generation
 # --------------------------------------------------------------------------
 
-_ITEM_META_CACHE_MAXSIZE_DEFAULT = 1024
+# item_meta() keeps whole CNF bodies (about 25 KB each at the shipped 400-var
+# shape), so the entry count is what bounds RSS. The old 200_000 bound let the
+# cache reach about 5 GB. 16_384 holds one full default page (50 items, the
+# CATHEDRAL_PERMINER_MAX_PAGE_LIMIT default) for every one of the 256 subnet
+# UIDs (12_800 items) with headroom, at about 410 MB worst case. Override with
+# CATHEDRAL_V2_ITEM_META_CACHE_MAXSIZE (any integer >= 1, read at import).
+_ITEM_META_CACHE_MAXSIZE_DEFAULT = 16_384
 _ITEM_META_CACHE_MAXSIZE_ENV = "CATHEDRAL_V2_ITEM_META_CACHE_MAXSIZE"
 
 
@@ -277,7 +283,7 @@ def _configured_item_meta_maxsize() -> int:
         try:
             val = int(raw)
             if val >= 1:
-                return min(val, 16_384)
+                return val
         except ValueError:
             pass
     return _ITEM_META_CACHE_MAXSIZE_DEFAULT
@@ -286,7 +292,7 @@ def _configured_item_meta_maxsize() -> int:
 _ITEM_META_CACHE_MAXSIZE = _configured_item_meta_maxsize()
 
 
-@lru_cache(maxsize=1024)
+@lru_cache(maxsize=4096)
 def _gen_cached(hotkey: str, epoch: int, tier: int, seq: int,
                 method: str, n_vars: int, n_clauses: int,
                 seed_fingerprint: str = "") -> tuple[str, list[int]]:
@@ -391,10 +397,22 @@ def item_meta(hotkey: str, epoch: int, tier: int, seq: int) -> tuple[str, str, i
     """Return per-item data the challenges page needs, plus the CNF body:
     (challenge_id, cnf_sha256, nvars, is_real, cnf_text).
 
-    Bounded LRU cache (default 1024 entries instead of 200k) keyed on every
-    runtime configuration dimension (method, shape, real_fraction,
-    challenge_source, seed_secret_fingerprint) so RSS stays memory-safe and
-    config/seed changes never return stale CNFs.
+    IMMUTABLE for a (hotkey, epoch, tier, seq) under one configuration, so
+    memoized: a warm page skips the expensive parse_cnf + sha256 and only mints
+    the (time-bound) token, removing the per-request CPU peg that starved the
+    worker threadpool under a challenges flood. The caller still bakes cnf_text
+    into v2_cnf_store (an idempotent INSERT OR IGNORE, so re-baking a warm item
+    is a cheap no-op) so the verify worker reads the store instead of
+    regenerating. The token is NOT cached (it carries expires_at/not_before and
+    must be minted fresh).
+
+    The cache is bounded (_ITEM_META_CACHE_MAXSIZE entries) and keyed on every
+    input generate_instance() reads (method, shape, real_fraction,
+    challenge_source, seed secret fingerprint), so it can never return a body
+    that generate_instance() would not produce right now.
+
+    is_real == (planted is None) so callers derive the kind label without
+    re-running the source predicate.
     """
     n_vars, n_clauses = shape_for(tier)
     return _item_meta_cached(

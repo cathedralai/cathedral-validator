@@ -11,7 +11,7 @@ def test_item_meta_cache_is_bounded_and_supports_cache_clear(monkeypatch):
 
     info = pm.item_meta.cache_info()
     assert info.maxsize is not None
-    assert info.maxsize <= 2048
+    assert info.maxsize < 200_000
     assert info.maxsize == pm._ITEM_META_CACHE_MAXSIZE  # noqa: SLF001
 
     first = pm.item_meta("hk-bound", 100, 1, 0)
@@ -22,6 +22,37 @@ def test_item_meta_cache_is_bounded_and_supports_cache_clear(monkeypatch):
 
     pm.item_meta.cache_clear()
     assert pm.item_meta.cache_info().currsize == 0
+
+
+def test_item_meta_cache_size_default_and_env_override(monkeypatch):
+    env = pm._ITEM_META_CACHE_MAXSIZE_ENV  # noqa: SLF001
+    assert env == "CATHEDRAL_V2_ITEM_META_CACHE_MAXSIZE"
+    monkeypatch.delenv(env, raising=False)
+    default = pm._configured_item_meta_maxsize()  # noqa: SLF001
+    # Holds one default page (50) for each of the 256 subnet UIDs.
+    assert default == 16_384
+    assert default >= 256 * pm.assignment_page_limit_max()
+    # Operators may go above the default; no hidden clamp.
+    monkeypatch.setenv(env, "50000")
+    assert pm._configured_item_meta_maxsize() == 50_000  # noqa: SLF001
+    monkeypatch.setenv(env, "64")
+    assert pm._configured_item_meta_maxsize() == 64  # noqa: SLF001
+    for bad in ("0", "-5", "lots", ""):
+        monkeypatch.setenv(env, bad)
+        assert pm._configured_item_meta_maxsize() == default  # noqa: SLF001
+
+
+def test_item_meta_matches_generate_instance_after_config_change(monkeypatch):
+    """The cached body always equals what generate_instance() (the verify
+    fallback) produces under the current configuration."""
+    monkeypatch.setenv("CATHEDRAL_V2_REAL_FRACTION", "0")
+    monkeypatch.setenv("CATHEDRAL_PUBLISHER_SEED_SECRET", "secret-one")
+    pm.item_meta.cache_clear()
+    pm.item_meta("hk-agree", 400, 2, 3)
+    monkeypatch.setenv("CATHEDRAL_PUBLISHER_SEED_SECRET", "secret-two")
+    cid, sha, _nvars, _is_real, cnf = pm.item_meta("hk-agree", 400, 2, 3)
+    gen_cid, gen_cnf, _planted = pm.generate_instance("hk-agree", 400, 2, 3)
+    assert (cid, cnf) == (gen_cid, gen_cnf)
 
 
 def test_item_meta_cache_invalidates_on_seed_secret_rotation(monkeypatch):
