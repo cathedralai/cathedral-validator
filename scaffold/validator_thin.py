@@ -9025,14 +9025,14 @@ def _require_reviewed_uid30_finalized_descendant(
         validator_uid_raw = substrate.query(
             module="SubtensorModule",
             storage_function="Uids",
-            params=[39, SN39_UID30_LAUNCH_VALIDATOR_HOTKEY],
+            params=[94, SN39_UID30_LAUNCH_VALIDATOR_HOTKEY],
             block_hash=latest_finalized_hash,
         )
         validator_uid = getattr(validator_uid_raw, "value", validator_uid_raw)
         validator_hotkey_raw = substrate.query(
             module="SubtensorModule",
             storage_function="Keys",
-            params=[39, SN39_UID30_LAUNCH_VALIDATOR_UID],
+            params=[94, SN39_UID30_LAUNCH_VALIDATOR_UID],
             block_hash=latest_finalized_hash,
         )
         live_validator_hotkey = getattr(
@@ -9041,7 +9041,7 @@ def _require_reviewed_uid30_finalized_descendant(
         target_uid_raw = substrate.query(
             module="SubtensorModule",
             storage_function="Uids",
-            params=[39, SN39_UID30_LAUNCH_MINER_HOTKEY],
+            params=[94, SN39_UID30_LAUNCH_MINER_HOTKEY],
             block_hash=latest_finalized_hash,
         )
         live_target_uid = getattr(target_uid_raw, "value", target_uid_raw)
@@ -9357,6 +9357,30 @@ def _mark_tick_reached_chain_call(runtime_contract: Any) -> None:
         pass
 
 
+def _expected_inclusion_subnet_owner_hotkey(
+    *,
+    netuid: int,
+    preflight: Any | None,
+) -> str | None:
+    """Return the subnet owner the receipt proof must see at the inclusion block.
+
+    SN39 keeps its historical pin. On SN94 the expected owner is the one the
+    pre-sign preflight read from chain at the finalized mapping block, which
+    the SN94 broadcast gate already requires to equal the configured burn
+    hotkey. No constant is pinned here, so an owner rotation is handled by the
+    same pre-sign gate as today. If the preflight carries no owner, the check
+    stays off (the behaviour before this change) rather than failing closed on
+    a missing value.
+    """
+    if netuid == 39:
+        return SN39_BURN_HOTKEY
+    if netuid == 94:
+        owner = getattr(preflight, "subnet_owner_hotkey", None)
+        if isinstance(owner, str) and owner:
+            return owner
+    return None
+
+
 def set_weights_on_chain(
     uid_weights: dict[int, float],
     *,
@@ -9582,7 +9606,10 @@ def set_weights_on_chain(
                     wire_weights=wire_values,
                     uid_hotkeys=uid_hotkeys,
                     expected_subnet_owner_hotkey=(
-                        SN39_BURN_HOTKEY if netuid == 39 else None
+                        _expected_inclusion_subnet_owner_hotkey(
+                            netuid=netuid,
+                            preflight=preflight,
+                        )
                     ),
                     inclusion_policy=inclusion_policy,
                     reason_out=proof_reason,
