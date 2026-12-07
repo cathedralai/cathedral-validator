@@ -118,7 +118,9 @@ class _PublicHTTPSConnection(http.client.HTTPSConnection):
                         pass
         if last_exc is not None:
             raise last_exc
-        raise urllib.error.URLError(f"HTTPS peer {self.host!r} has no reachable public IP")
+        raise urllib.error.URLError(
+            f"HTTPS peer {self.host!r} has no reachable public IP"
+        )
 
 
 class PublicHttpsHandler(urllib.request.HTTPSHandler):
@@ -151,11 +153,7 @@ def read_regular_file_bounded(
     keeps a FIFO from blocking the open, so a pipe or device is refused rather
     than read without bound.
     """
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         fd = os.open(path, flags)
     except OSError as exc:

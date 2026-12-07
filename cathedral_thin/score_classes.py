@@ -1329,9 +1329,9 @@ def fetch_report(location: str, *, timeout: float = 10.0) -> bytes:
             location, headers={"Accept": "application/json"}, method="GET"
         )
         try:
-            with urllib.request.build_opener(
-                _NoRedirect(), PublicHttpsHandler()
-            ).open(request, timeout=timeout) as response:
+            with urllib.request.build_opener(_NoRedirect(), PublicHttpsHandler()).open(
+                request, timeout=timeout
+            ) as response:
                 length = response.headers.get("Content-Length")
                 if length is not None:
                     try:

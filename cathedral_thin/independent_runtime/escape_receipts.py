@@ -713,8 +713,7 @@ def _fetch_https(
         method="GET",
     )
     open_request = (
-        opener
-        or urllib.request.build_opener(_NoRedirect(), PublicHttpsHandler()).open
+        opener or urllib.request.build_opener(_NoRedirect(), PublicHttpsHandler()).open
     )
     try:
         with open_request(request, timeout=_feed_remaining(deadline)) as response:

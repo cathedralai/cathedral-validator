@@ -31,7 +31,9 @@ from cathedral_thin.score_classes import MAX_REPORT_BYTES, fetch_report
         "https://sub.localhost/feed",
     ],
 )
-def test_private_and_metadata_urls_rejected_across_all_three_fetchers(bad_url: str) -> None:
+def test_private_and_metadata_urls_rejected_across_all_three_fetchers(
+    bad_url: str,
+) -> None:
     with pytest.raises(EscapeReceiptError, match="public address"):
         escape_receipts.load_receipt_feed(bad_url)
 
@@ -115,7 +117,9 @@ def test_public_https_connection_pins_validated_public_ip_with_sni(
             calls["server_hostname"] = server_hostname
             return "wrapped-tls-socket"
 
-    def fake_create_connection(addr: tuple[str, int], timeout: Any, source_address: Any) -> _FakeSock:
+    def fake_create_connection(
+        addr: tuple[str, int], timeout: Any, source_address: Any
+    ) -> _FakeSock:
         calls["dial_addr"] = addr
         return _FakeSock()
 
@@ -166,7 +170,9 @@ def test_fetchers_install_public_https_handler(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(urllib.request, "build_opener", fake_build_opener)
 
-    assert escape_receipts._fetch_https("https://api.cathedral.computer/escape") == b"[]"
+    assert (
+        escape_receipts._fetch_https("https://api.cathedral.computer/escape") == b"[]"
+    )
     assert (
         updater.fetch_bounded_https(
             "https://releases.cathedral.computer/meta.json", maximum_bytes=1024
@@ -242,9 +248,7 @@ def test_real_fetch_targets_pass_host_checks(url: str) -> None:
     import urllib.parse
 
     host = urllib.parse.urlsplit(url).hostname
-    assert public_https.reject_non_public_host_literal(
-        host, error=ValueError
-    ) == host
+    assert public_https.reject_non_public_host_literal(host, error=ValueError) == host
     escape_receipts._require_source(url.split("?")[0])
     assert updater._https_url(url, label="download URL") == url
     handler = updater._HttpsOnlyRedirects()
@@ -262,9 +266,7 @@ def test_real_targets_dial_their_public_answer_with_sni(
         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.16.0.1", 443)),
         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("185.199.108.133", 443)),
     ]
-    monkeypatch.setattr(
-        public_https, "getaddrinfo_bounded", lambda _h, _p, _t: answers
-    )
+    monkeypatch.setattr(public_https, "getaddrinfo_bounded", lambda _h, _p, _t: answers)
     dialed: list[tuple[str, int]] = []
 
     class _Ctx:
