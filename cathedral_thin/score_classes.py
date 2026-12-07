@@ -1302,6 +1302,12 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def fetch_report(location: str, *, timeout: float = 10.0) -> bytes:
+    from .independent_runtime.public_https import (
+        PublicHttpsHandler,
+        read_regular_file_bounded,
+        reject_non_public_host_literal,
+    )
+
     parsed = urllib.parse.urlsplit(location)
     if parsed.scheme in {"http", "https"}:
         if parsed.scheme != "https":
@@ -1314,13 +1320,18 @@ def fetch_report(location: str, *, timeout: float = 10.0) -> bytes:
             or not parsed.hostname
         ):
             raise ThinSubnetError("invalid remote score report location")
+        reject_non_public_host_literal(
+            parsed.hostname,
+            error=ThinSubnetError,
+            label="remote score report URL",
+        )
         request = urllib.request.Request(
             location, headers={"Accept": "application/json"}, method="GET"
         )
         try:
-            with urllib.request.build_opener(_NoRedirect()).open(
-                request, timeout=timeout
-            ) as response:
+            with urllib.request.build_opener(
+                _NoRedirect(), PublicHttpsHandler()
+            ).open(request, timeout=timeout) as response:
                 length = response.headers.get("Content-Length")
                 if length is not None:
                     try:
@@ -1353,17 +1364,14 @@ def fetch_report(location: str, *, timeout: float = 10.0) -> bytes:
         if parsed.scheme == "file"
         else location
     ).expanduser()
-    try:
-        if path.stat().st_size > MAX_REPORT_BYTES:
-            raise ThinSubnetError("score report exceeds size limit")
-        raw = path.read_bytes()
-    except ThinSubnetError:
-        raise
-    except OSError as exc:
-        raise ThinSubnetError(f"could not read score report: {path}") from exc
-    if len(raw) > MAX_REPORT_BYTES:
-        raise ThinSubnetError("score report exceeds size limit")
-    return raw
+    return read_regular_file_bounded(
+        path,
+        max_bytes=MAX_REPORT_BYTES,
+        error=ThinSubnetError,
+        not_regular_msg=f"score report is not a regular file: {path}",
+        too_large_msg="score report exceeds size limit",
+        unreadable_msg=f"could not read score report: {path}",
+    )
 
 
 def load_best_report(

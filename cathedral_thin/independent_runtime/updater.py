@@ -45,6 +45,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .preview_io import canonical_document_bytes
+from .public_https import PublicHttpsHandler, reject_non_public_host_literal
 
 
 METADATA_SCHEMA = "cathedral_validator_release_v1"
@@ -178,6 +179,11 @@ def _https_url(value: object, *, label: str) -> str:
         or parsed.password
     ):
         raise UpdateRefused(f"{label} must be an HTTPS URL without credentials")
+    reject_non_public_host_literal(
+        parsed.hostname,
+        error=UpdateRefused,
+        label=label,
+    )
     return value
 
 
@@ -366,7 +372,7 @@ def fetch_bounded_https(
     """Fetch bounded bytes without credentials or a downgrade redirect."""
 
     _https_url(url, label="download URL")
-    opener = urllib.request.build_opener(_HttpsOnlyRedirects())
+    opener = urllib.request.build_opener(_HttpsOnlyRedirects(), PublicHttpsHandler())
     request = urllib.request.Request(
         url, headers={"Accept": "application/json,application/octet-stream"}
     )
