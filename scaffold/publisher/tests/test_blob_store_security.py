@@ -94,9 +94,9 @@ def test_local_enforces_max_bytes(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "url,expected",
     [
-        ("http://169.254.169.254/computeMetadata/v1/", "insecure_blob_url_scheme"),
-        ("http://example.com/blob", "insecure_blob_url_scheme"),
-        ("HTTP://example.com/blob", "insecure_blob_url_scheme"),
+        ("http://169.254.169.254/computeMetadata/v1/", "non_public_blob_host"),
+        ("HTTP://127.0.0.1:8080/blob", "non_public_blob_host"),
+        ("http://[::1]/blob", "non_public_blob_host"),
         ("https://user:pass@example.com/blob", "credentialed_blob_url_not_allowed"),
         ("https://example.com/blob\r\nX-Injected: 1", "invalid_blob_url"),
         ("file:///etc/passwd", "cid_fetch_backend_not_configured"),
@@ -138,12 +138,14 @@ def test_composite_blocks_non_public_ips_and_mixed_dns(
         store.fetch("https://evil.example/blob")
 
 
-def test_composite_positive_control_pinned_https_fetch_and_no_redirect(
+def test_composite_positive_control_pinned_https_fetch_and_private_redirect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls: list[dict] = []
 
     def fake_getaddrinfo(host, port, type=0):
+        if host == "169.254.169.254":  # the redirect's metadata address
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (host, port))]
         assert host == "blobs.example"
         assert port == 443
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
@@ -193,8 +195,9 @@ def test_composite_positive_control_pinned_https_fetch_and_no_redirect(
     assert calls[0]["target"] == "/ok?v=1"
     assert calls[0]["min_tls"] == bs.ssl.TLSVersion.TLSv1_2
 
-    # Redirects are never followed
-    with pytest.raises(ValueError, match="blob_http_status_302"):
+    # A redirect to the metadata address is checked like the first hop and refused
+    # (here the allowlist refuses it first; the open-store case is covered below)
+    with pytest.raises(ValueError, match="disallowed_blob_host"):
         store.fetch("https://blobs.example/redirect")
 
     # max_bytes enforced during streaming
@@ -204,3 +207,109 @@ def test_composite_positive_control_pinned_https_fetch_and_no_redirect(
     # Host allowlist blocks unlisted hosts before DNS
     with pytest.raises(ValueError, match="disallowed_blob_host"):
         store.fetch("https://other.example/ok")
+
+
+def _fake_web(monkeypatch: pytest.MonkeyPatch, dns: dict[str, list[str]], routes: dict[tuple[str, str], tuple]):
+    """Fake DNS + pinned connections (HTTP and HTTPS); returns the call log."""
+    calls: list[dict] = []
+
+    def fake_getaddrinfo(host, port, type=0):
+        if host not in dns:
+            raise socket.gaierror("no such host")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port)) for ip in dns[host]]
+
+    class FakeConn:
+        scheme = "https"
+
+        def __init__(self, host, port, *, peer_ip, deadline, context=None):
+            self.sock = _FakeSock()
+            calls.append({"scheme": self.scheme, "host": host, "port": port, "peer_ip": peer_ip})
+
+        def _remaining(self) -> float:
+            return 5.0
+
+        def connect(self) -> None:
+            return None
+
+        def request(self, method, target, headers):
+            calls[-1]["target"] = target
+            calls[-1]["headers"] = headers
+
+        def getresponse(self):
+            status, body, headers = routes[(calls[-1]["host"], calls[-1]["target"])]
+            return _FakeResponse(status, body, headers)
+
+        def close(self) -> None:
+            return None
+
+    class FakeHttpConn(FakeConn):
+        scheme = "http"
+
+    monkeypatch.setattr(bs.socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(bs, "_PinnedHTTPSConnection", FakeConn)
+    monkeypatch.setattr(bs, "_PinnedHTTPConnection", FakeHttpConn)
+    return calls
+
+
+def test_plain_http_public_host_still_fetches_pinned(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Today's behaviour kept: a public http:// blob URL works (bytes are sha-checked later).
+    calls = _fake_web(monkeypatch, {"blobs.example": ["93.184.216.34"]},
+                      {("blobs.example", "/b"): (200, b"plain", None)})
+    store = bs.CompositeBlobStore(bs.LocalBlobStore(tmp_path / "blobs"))
+    assert store.fetch("http://blobs.example/b") == b"plain"
+    assert calls == [{"scheme": "http", "host": "blobs.example", "port": 80, "peer_ip": "93.184.216.34",
+                      "target": "/b", "headers": {"Host": "blobs.example", "User-Agent": "cathedral-v2-verifier/1"}}]
+
+
+def test_public_redirect_followed_and_rechecked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _fake_web(
+        monkeypatch,
+        {"a.example": ["93.184.216.34"], "cdn.example": ["93.184.216.35"], "inside.example": ["10.1.2.3"]},
+        {
+            ("a.example", "/x"): (302, b"", {"Location": "https://cdn.example/obj?sig=1"}),
+            ("cdn.example", "/obj?sig=1"): (200, b"blob", None),
+            ("a.example", "/rebind"): (307, b"", {"Location": "https://inside.example/"}),
+            ("a.example", "/rel"): (301, b"", {"Location": "/x"}),
+            ("a.example", "/loop"): (302, b"", {"Location": "/loop"}),
+        },
+    )
+    store = bs.CompositeBlobStore(bs.LocalBlobStore(tmp_path / "blobs"))
+    assert store.fetch("https://a.example/x") == b"blob"
+    assert [c["peer_ip"] for c in calls] == ["93.184.216.34", "93.184.216.35"]
+    assert store.fetch("https://a.example/rel") == b"blob"
+    with pytest.raises(ValueError, match="non_public_blob_host"):
+        store.fetch("https://a.example/rebind")
+    with pytest.raises(ValueError, match="blob_too_many_redirects"):
+        store.fetch("https://a.example/loop")
+    # The allowlist applies to every hop, not only the first.
+    listed = bs.CompositeBlobStore(bs.LocalBlobStore(tmp_path / "blobs"), allowed_hosts=("a.example",))
+    with pytest.raises(ValueError, match="disallowed_blob_host"):
+        listed.fetch("https://a.example/x")
+
+
+def test_operator_gateway_host_may_be_private_but_its_redirects_may_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_web(
+        monkeypatch,
+        {"gw.internal": ["10.0.0.7"], "other.internal": ["10.0.0.8"]},
+        {
+            ("gw.internal", "/ipfs/ipfs%3A%2F%2Fbafyok"): (200, b"cid-bytes", None),
+            ("gw.internal", "/ipfs/ipfs%3A%2F%2Fbafyhop"): (302, b"", {"Location": "http://other.internal/"}),
+        },
+    )
+    store = bs.CompositeBlobStore(
+        bs.LocalBlobStore(tmp_path / "blobs"),
+        gateway_template="http://gw.internal/ipfs/{cid}",
+        allowed_hosts=("public.example",),
+    )
+    assert store.fetch("ipfs://bafyok") == b"cid-bytes"
+    with pytest.raises(ValueError, match="disallowed_blob_host|non_public_blob_host"):
+        store.fetch("ipfs://bafyhop")
+    # A miner URL naming the gateway host directly gets no trust.
+    with pytest.raises(ValueError, match="disallowed_blob_host"):
+        store.fetch("http://gw.internal/ipfs/ipfs%3A%2F%2Fbafyok")
+    open_store = bs.CompositeBlobStore(bs.LocalBlobStore(tmp_path / "blobs"),
+                                       gateway_template="http://gw.internal/ipfs/{cid}")
+    with pytest.raises(ValueError, match="non_public_blob_host"):
+        open_store.fetch("http://gw.internal/ipfs/ipfs%3A%2F%2Fbafyok")
