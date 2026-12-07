@@ -423,7 +423,34 @@ def finalized_serving_miners_snapshot(
 
 
 INFRA_HALT_ENV = "CATHEDRAL_INFRA_HALT"
+INFRA_HALT_DEFAULT_ENV = "CATHEDRAL_INFRA_HALT_DEFAULT"
 INFRA_HALT_SCOPED = "scoped"
+INFRA_HALT_GLOBAL = "global"
+
+
+def resolve_infra_halt_mode(
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """Return ``(effective_mode, source)`` for the compute-lane infra-halt rule.
+
+    Explicit ``CATHEDRAL_INFRA_HALT`` always wins (``scoped`` or ``global``;
+    any other non-empty value fails safe to ``global``). When unset or empty,
+    ``CATHEDRAL_INFRA_HALT_DEFAULT=scoped`` enables the per-lane/scoped default
+    for canary rollout; otherwise the fleet default remains ``global``.
+    """
+
+    source_env = os.environ if env is None else env
+    explicit = source_env.get(INFRA_HALT_ENV, "").strip()
+    if explicit == INFRA_HALT_SCOPED:
+        return INFRA_HALT_SCOPED, "env"
+    if explicit == INFRA_HALT_GLOBAL:
+        return INFRA_HALT_GLOBAL, "env"
+    if explicit:
+        return INFRA_HALT_GLOBAL, "invalid_fallback"
+    default_setting = source_env.get(INFRA_HALT_DEFAULT_ENV, "").strip()
+    if default_setting == INFRA_HALT_SCOPED:
+        return INFRA_HALT_SCOPED, "canary_default"
+    return INFRA_HALT_GLOBAL, "default"
 
 
 # Time the escape read leaves for the writer, as the shadow anchor read does.
@@ -877,7 +904,8 @@ def compute_lane_unproven(result: MultiComputeRound) -> str | None:
         return None
     if _verifier_outage(result):
         return "machine verification round is not fully proven"
-    if os.environ.get(INFRA_HALT_ENV, "").strip() != INFRA_HALT_SCOPED:
+    mode, _source = resolve_infra_halt_mode()
+    if mode != INFRA_HALT_SCOPED:
         return (
             "machine verification round is not fully proven (the verifiers "
             "passed other machines of each INFRA kind this round, so "
@@ -1981,6 +2009,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     capacity_shadow = _capacity_shadow_from_environment()
     tdx_policy = _tdx_measurement_policy_from_environment()
+    infra_halt_mode, infra_halt_source = resolve_infra_halt_mode()
+    # Printed only when a setting is present, so a validator with neither
+    # setting keeps exactly today's startup output.
+    if infra_halt_source != "default":
+        _print_event(
+            {
+                "infra_halt_policy": {
+                    "mode": infra_halt_mode,
+                    "source": infra_halt_source,
+                }
+            }
+        )
     # On by default with the release feed (AB#830). The operator turns it
     # off with CATHEDRAL_ESCAPE_WEIGHT_FRACTION=0; a set value always wins. A
     # malformed setting refuses to start rather than silently paying nobody.

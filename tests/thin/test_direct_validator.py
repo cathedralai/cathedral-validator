@@ -727,6 +727,110 @@ def test_approved_infra_without_a_pass_of_the_same_kind_burns_the_lane(
     assert (planned.wire_uids, planned.wire_weights) == ((BURN_UID,), (W,))
 
 
+def test_infra_halt_canary_default_setting_and_explicit_override(monkeypatch) -> None:
+    """Default stays global until CATHEDRAL_INFRA_HALT_DEFAULT=scoped is opted in;
+    explicit CATHEDRAL_INFRA_HALT=global rolls back immediately; true verifier
+    outages still burn the compute lane."""
+
+    monkeypatch.delenv(runtime.INFRA_HALT_ENV, raising=False)
+    monkeypatch.delenv(runtime.INFRA_HALT_DEFAULT_ENV, raising=False)
+    assert runtime.resolve_infra_halt_mode() == ("global", "default")
+
+    partial_infra = _tee_round(
+        dict(machine_row("1"), tee_kind="tdx"),
+        _infra_row("2", uid=20, hotkey=MINER_TWO, kind="tdx"),
+        qvl=1,
+    )
+    # Default OFF: global compute-lane burn
+    planned_default = build_direct_plan(
+        snapshot(miners=(MINER_ONE_AXON, MINER_TWO_AXON)), partial_infra
+    )
+    assert (planned_default.wire_uids, planned_default.wire_weights) == (
+        (BURN_UID,),
+        (W,),
+    )
+
+    # Canary ON: scoped default zeroes only the INFRA machine and pays passing miner
+    monkeypatch.setenv(runtime.INFRA_HALT_DEFAULT_ENV, "scoped")
+    assert runtime.resolve_infra_halt_mode() == ("scoped", "canary_default")
+    planned_canary = build_direct_plan(
+        snapshot(miners=(MINER_ONE_AXON, MINER_TWO_AXON)), partial_infra
+    )
+    assert planned_canary.raw_scores == ((19, 1), (20, 0))
+    assert planned_canary.wire_uids == (BURN_UID, 19)
+
+    # True outage under canary ON (no PASS of same TEE kind): STILL burns compute lane
+    outage = _tee_round(
+        dict(machine_row("1"), tee_kind="sev_snp"),
+        _infra_row("2", uid=20, hotkey=MINER_TWO, kind="tdx"),
+        qvl=1,
+    )
+    planned_outage = build_direct_plan(
+        snapshot(miners=(MINER_ONE_AXON, MINER_TWO_AXON)), outage
+    )
+    assert (planned_outage.wire_uids, planned_outage.wire_weights) == (
+        (BURN_UID,),
+        (W,),
+    )
+
+    # Explicit global override wins over canary default (instant rollback)
+    monkeypatch.setenv(runtime.INFRA_HALT_ENV, "global")
+    assert runtime.resolve_infra_halt_mode() == ("global", "env")
+    planned_rollback = build_direct_plan(
+        snapshot(miners=(MINER_ONE_AXON, MINER_TWO_AXON)), partial_infra
+    )
+    assert (planned_rollback.wire_uids, planned_rollback.wire_weights) == (
+        (BURN_UID,),
+        (W,),
+    )
+
+    # Typo in explicit CATHEDRAL_INFRA_HALT fails safe to global even with canary default
+    monkeypatch.setenv(runtime.INFRA_HALT_ENV, "SCOPED")
+    assert runtime.resolve_infra_halt_mode() == ("global", "invalid_fallback")
+    planned_typo = build_direct_plan(
+        snapshot(miners=(MINER_ONE_AXON, MINER_TWO_AXON)), partial_infra
+    )
+    assert (planned_typo.wire_uids, planned_typo.wire_weights) == ((BURN_UID,), (W,))
+
+
+def _main_infra_halt_is_scoped(env: dict[str, str]) -> bool:
+    # The rule on main before CATHEDRAL_INFRA_HALT_DEFAULT existed, copied
+    # verbatim so the parity test below pins today's behaviour.
+    return env.get("CATHEDRAL_INFRA_HALT", "").strip() == "scoped"
+
+
+@pytest.mark.parametrize(
+    "value", [None, "", " ", "global", "scoped", " scoped ", "SCOPED", "any"]
+)
+def test_infra_halt_without_the_canary_setting_matches_main(value, monkeypatch) -> None:
+    monkeypatch.delenv(runtime.INFRA_HALT_DEFAULT_ENV, raising=False)
+    env: dict[str, str] = {}
+    if value is None:
+        monkeypatch.delenv(runtime.INFRA_HALT_ENV, raising=False)
+    else:
+        monkeypatch.setenv(runtime.INFRA_HALT_ENV, value)
+        env[runtime.INFRA_HALT_ENV] = value
+    partial_infra = _tee_round(
+        dict(machine_row("1"), tee_kind="tdx"),
+        _infra_row("2", uid=20, hotkey=MINER_TWO, kind="tdx"),
+        qvl=1,
+    )
+
+    mode, _source = runtime.resolve_infra_halt_mode()
+    planned = build_direct_plan(
+        snapshot(miners=(MINER_ONE_AXON, MINER_TWO_AXON)), partial_infra
+    )
+
+    scoped = _main_infra_halt_is_scoped(env)
+    assert (mode == "scoped") is scoped
+    if scoped:
+        assert runtime.compute_lane_unproven(partial_infra) is None
+        assert planned.raw_scores == ((19, 1), (20, 0))
+    else:
+        assert "=scoped would pay it" in runtime.compute_lane_unproven(partial_infra)
+        assert (planned.wire_uids, planned.wire_weights) == ((BURN_UID,), (W,))
+
+
 class Extrinsic:
     def __init__(
         self, value: dict[str, object], *, extrinsic_hash: str = EXTRINSIC_HASH

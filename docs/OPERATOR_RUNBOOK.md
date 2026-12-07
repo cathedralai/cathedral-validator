@@ -312,6 +312,14 @@ changes.
   In a partial outage that means honest machines lose that round's share to
   the machines that passed. A round with no PASS of an INFRA kind still halts.
 
+  `CATHEDRAL_INFRA_HALT_DEFAULT=scoped` (same drop-in, or `-e` on the Docker
+  `docker run` command) turns on the same scoped rule for a canary validator.
+  An explicit `CATHEDRAL_INFRA_HALT` always wins over it: `global` keeps the
+  lane burn even when the canary default is set, and any value other than
+  `scoped` or `global` is treated as `global`. With neither set, the rule is
+  `global`, as before. The validator prints the rule in use at startup as
+  `{"infra_halt_policy": {"mode": ..., "source": ...}}`.
+
 
 ## Escape room payouts
 
