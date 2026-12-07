@@ -2074,11 +2074,21 @@ def _capacity_id(owner_hotkey: str, node_id: str) -> str:
     return "tee-" + hashlib.sha256(f"{owner_hotkey}:{node_id}".encode()).hexdigest()[:16]
 
 
-_TEE_GPU_MAX_BODY_BYTES = 256 * 1024
+_TEE_GPU_MAX_BODY_ENV = "CATHEDRAL_TEE_GPU_MAX_BODY_BYTES"
+
+
+def _tee_gpu_max_body_bytes() -> int:
+    """Optional body cap for TEE GPU routes (VAL-SCF-007). 0 (default) = no cap."""
+    try:
+        return int(os.environ.get(_TEE_GPU_MAX_BODY_ENV, "0").strip() or 0)
+    except ValueError:
+        return 0
 
 
 async def _read_bounded_json_bytes(request: Request, max_bytes: int | None = None) -> bytes:
-    cap = _TEE_GPU_MAX_BODY_BYTES if max_bytes is None else max_bytes
+    cap = _tee_gpu_max_body_bytes() if max_bytes is None else max_bytes
+    if cap <= 0:
+        return await request.body()
     cl = request.headers.get("content-length", "").strip()
     if cl:
         try:
@@ -2103,7 +2113,7 @@ async def _read_bounded_json_bytes(request: Request, max_bytes: int | None = Non
 async def _json_body(request: Request) -> dict[str, Any]:
     raw = await _read_bounded_json_bytes(request)
     try:
-        body = json.loads(raw.decode("utf-8"))
+        body = json.loads(raw)  # same parse as request.json()
     except Exception:
         raise HTTPException(400, "expected_json_body")
     if not isinstance(body, dict):
@@ -2116,7 +2126,7 @@ async def _optional_json_body(request: Request) -> dict[str, Any]:
     if not raw.strip():
         return {}
     try:
-        body = json.loads(raw.decode("utf-8"))
+        body = json.loads(raw)  # same parse as request.json()
     except Exception:
         return {}
     if body is None:

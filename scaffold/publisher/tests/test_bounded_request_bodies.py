@@ -99,7 +99,7 @@ def test_read_bounded_body_aborts_chunked_stream_early_and_preserves_valid_body(
 
 
 def test_tee_gpu_json_body_aborts_oversized_chunked_stream_and_keeps_normal_json(monkeypatch):
-    monkeypatch.setattr(tee_gpu, "_TEE_GPU_MAX_BODY_BYTES", 1024)
+    monkeypatch.setenv("CATHEDRAL_TEE_GPU_MAX_BODY_BYTES", "1024")
 
     async def run():
         # Positive control: valid JSON object under cap
@@ -187,3 +187,86 @@ def test_v2_lean_ingress_aborts_chunked_bitset_mid_stream(tmp_path):
         assert pulled["count"] <= 3
 
     asyncio.run(run())
+
+
+def test_new_caps_default_off_read_whole_body(monkeypatch):
+    """Routes that had no cap on main keep no cap unless an operator sets one."""
+    monkeypatch.delenv("CATHEDRAL_TEE_GPU_MAX_BODY_BYTES", raising=False)
+    big = {"evidence": "E" * (3 * 1024 * 1024)}
+    raw = json.dumps(big).encode("utf-8")
+
+    async def run():
+        req, _ = _make_chunked_request([raw[i:i + 65536] for i in range(0, len(raw), 65536)])
+        assert await tee_gpu._json_body(req) == big  # noqa: SLF001
+        req2, _ = _make_chunked_request([raw])
+        assert await app_mod._read_body_capped(req2, 0, "attest_body_too_large") == raw  # noqa: SLF001
+        req3, pulled3 = _make_chunked_request([b"x" * 512 for _ in range(50)])
+        with pytest.raises(HTTPException) as exc:
+            await app_mod._read_body_capped(req3, 1024, "manifest_body_too_large")  # noqa: SLF001
+        assert exc.value.status_code == 413
+        assert exc.value.detail == "manifest_body_too_large"
+        assert pulled3["count"] <= 3
+
+    asyncio.run(run())
+
+
+def _shadow_app(tmp_path, monkeypatch, max_solution: int):
+    from scaffold.publisher.tests import test_solution_manifest_v2 as m
+
+    m._build(  # noqa: SLF001
+        tmp_path, monkeypatch, enabled=True, role="all", separate_v2=True, shadow_v1=True)
+    # Rebuild with the solution cap under test (env is read at build time).
+    monkeypatch.setenv("CATHEDRAL_V2_SHADOW_V1_MAX_SOLUTION_BYTES", str(max_solution))
+    app = app_mod.build_app(
+        database_path=str(tmp_path / "pub2.sqlite"), signing_key_hex=m.SIGNING_KEY_HEX)
+    return app, m
+
+
+def test_shadow_v1_urlencoded_solution_at_cap_is_not_refused_by_body_cap(tmp_path, monkeypatch):
+    """A solution at the solution cap, url-encoded (newlines become %0A), must pass the body cap."""
+    from fastapi.testclient import TestClient
+
+    app, m = _shadow_app(tmp_path, monkeypatch, 200_000)
+    # 200,000-byte solution, mostly newlines: about 600 KB once url-encoded,
+    # far over 200,000 + 64 KiB but under 3 x 200,000 + 64 KiB.
+    solution = "s SATISFIABLE\n" + "\n" * (200_000 - len("s SATISFIABLE\n"))
+    assert len(solution.encode("utf-8")) == 200_000
+    kp = m._keypair("//ShadowCap")  # noqa: SLF001
+    body = {
+        "card_id": m._FAMILY,  # noqa: SLF001
+        "challenge_id": "pm-t1-e1-shadow",
+        "dimacs_solution": solution,
+        "submitted_at": m._now_iso(),  # noqa: SLF001
+    }
+    r = TestClient(app).post(
+        "/v2/shadow/v1/agents/submit",
+        data=body,
+        headers=m._v1_submit_headers(  # noqa: SLF001
+            kp, challenge_id=body["challenge_id"], solution=solution,
+            submitted_at=body["submitted_at"]),
+    )
+    assert r.status_code != 413, r.text
+    assert r.json().get("detail") != "invalid_v1_submit_form", r.text
+
+
+def test_shadow_v1_oversized_chunked_body_is_refused_with_same_detail(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    app, m = _shadow_app(tmp_path, monkeypatch, 1_000_000)
+    kp = m._keypair("//ShadowBig")  # noqa: SLF001
+
+    def gen():
+        for _ in range(200):
+            yield b"a" * 65536  # 12.5 MiB total, over 3 x 1,000,000 + 64 KiB (and over Starlette limits)
+
+    r = TestClient(app).post(
+        "/v2/shadow/v1/agents/submit",
+        content=gen(),
+        headers={
+            **m._v1_submit_headers(  # noqa: SLF001
+                kp, challenge_id="pm-t1-e1-shadow", solution="x", submitted_at=m._now_iso()),
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+    )
+    assert r.status_code == 413
+    assert r.json()["detail"] == "solution_too_large"

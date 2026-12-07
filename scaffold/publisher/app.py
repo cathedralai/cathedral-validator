@@ -195,9 +195,10 @@ def _env_bytes(name: str, default: int) -> int:
         return positive_default
 
 
-_ATTEST_MAX_BODY_BYTES = 512 * 1024
-_MANIFEST_MAX_BODY_BYTES = 64 * 1024
+# Room for form field names, other fields and multipart boundaries on shadow-v1.
 _SHADOW_V1_FORM_OVERHEAD_BYTES = 65_536
+# A url-encoded form can grow each solution byte to three bytes (%0A).
+_SHADOW_V1_FORM_EXPANSION = 3
 
 
 async def _read_bounded_body(
@@ -252,6 +253,14 @@ async def _read_bounded_body(
         accumulated.extend(chunk)
 
     return bytes(accumulated)
+
+
+async def _read_body_capped(request: Request, max_bytes: int, too_large_detail: str) -> bytes:
+    """Stream-read the body with a cap; a cap of 0 or less means no cap (today's read)."""
+    if max_bytes > 0:
+        return await _read_bounded_body(
+            request, max_bytes, too_large_detail=too_large_detail)
+    return await request.body()
 
 
 def _cnf_token_secret(service_role: str) -> bytes:
@@ -890,6 +899,10 @@ def build_app(
     v2_shadow_v1_enabled = _env_bool("CATHEDRAL_V2_SHADOW_V1_ENABLED", False)
     v2_shadow_v1_max_solution_bytes = _env_int(
         "CATHEDRAL_V2_SHADOW_V1_MAX_SOLUTION_BYTES", solution_blob_upload_max_bytes)
+    # VAL-SCF-007: optional stream caps for bodies that had no cap before.
+    # 0 (default) keeps today's behaviour: the body is read with no cap.
+    attest_max_body_bytes = _env_int("CATHEDRAL_ATTEST_MAX_BODY_BYTES", 0)
+    manifest_max_body_bytes = _env_int("CATHEDRAL_V2_MANIFEST_MAX_BODY_BYTES", 0)
     v2_submit_bitset_enabled = _env_bool(
         "CATHEDRAL_V2_SUBMIT_BITSET_ENABLED", launch_profile.converged())
     # V1-style lazy issuance for the V2 challenges page: descriptors only, no
@@ -2755,13 +2768,10 @@ def build_app(
         intel = _attest_intel_verifier()
         if intel is None:
             raise HTTPException(503, "attestation_verifier_not_configured")
-        raw_attest = await _read_bounded_body(
-            request,
-            _ATTEST_MAX_BODY_BYTES,
-            too_large_detail="attest_body_too_large",
-        )
+        raw_attest = await _read_body_capped(
+            request, attest_max_body_bytes, "attest_body_too_large")
         try:
-            payload = json.loads(raw_attest.decode("utf-8"))
+            payload = json.loads(raw_attest)  # same parse as request.json()
         except Exception:
             raise HTTPException(400, "malformed_json")
         if not isinstance(payload, dict):
@@ -6878,17 +6888,19 @@ def build_app(
         """
         if not (solution_manifest_enabled and v2_shadow_v1_enabled):
             raise HTTPException(404, "v2_shadow_v1_not_enabled")
+        # The body cap follows the solution cap: worst-case url-encoding growth
+        # plus form overhead, so every solution main accepts still fits.
+        # No solution cap (0) means no body cap, as before.
         shadow_cap = (
-            v2_shadow_v1_max_solution_bytes + _SHADOW_V1_FORM_OVERHEAD_BYTES
+            v2_shadow_v1_max_solution_bytes * _SHADOW_V1_FORM_EXPANSION
+            + _SHADOW_V1_FORM_OVERHEAD_BYTES
             if v2_shadow_v1_max_solution_bytes > 0
-            else 4 * 1024 * 1024
+            else 0
         )
-        raw_body = await _read_bounded_body(
-            request,
-            shadow_cap,
-            too_large_detail="solution_too_large",
-        )
-        request._body = raw_body  # preserve cached body for request.form()
+        raw_body = await _read_body_capped(request, shadow_cap, "solution_too_large")
+        # Starlette's request.form() reads request._body when it is set; set it
+        # so the form parser sees the same bytes we hashed.
+        request._body = raw_body
         request_sha = hashlib.sha256(raw_body).hexdigest()
         try:
             form = await request.form()
@@ -7364,13 +7376,10 @@ def build_app(
         """
         if not manifest_blob_compat_enabled:
             raise HTTPException(404, "solution_manifest_v2_not_enabled")
-        raw_manifest = await _read_bounded_body(
-            request,
-            _MANIFEST_MAX_BODY_BYTES,
-            too_large_detail="manifest_body_too_large",
-        )
+        raw_manifest = await _read_body_capped(
+            request, manifest_max_body_bytes, "manifest_body_too_large")
         try:
-            body = json.loads(raw_manifest.decode("utf-8"))
+            body = json.loads(raw_manifest)  # same parse as request.json()
         except Exception:
             raise HTTPException(400, "invalid_json_manifest")
         try:
