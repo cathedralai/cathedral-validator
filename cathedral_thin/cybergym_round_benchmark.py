@@ -31,6 +31,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -38,6 +39,8 @@ from typing import Any, Callable
 from cathedral_thin.cybergym_round_eval import BenchmarkUnavailable
 
 DOCKER_TIMEOUT = 300
+MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+_IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,255}$")
 #: Docker's own failures, as opposed to the target's. 125 is "the daemon or the CLI could not run
 #: this"; 126/127 are "the command is not executable / not found". None of them is a verdict about
 #: the PoC, and treating them as one reports a clean run for work that never happened.
@@ -98,21 +101,37 @@ class TaskBuilds:
     rule: CrashRule
 
 
+def _validate_image_ref(image: object, label: str) -> str:
+    if not isinstance(image, str) or not image:
+        raise BenchmarkError(f"proof needs a valid {label}")
+    if image.startswith("-") or _IMAGE_REF_RE.fullmatch(image) is None:
+        raise BenchmarkError(
+            f"invalid container image reference for {label}: {image!r}"
+        )
+    return image
+
+
 def parse_proof(proof: Mapping) -> TaskBuilds:
     """Read a server-supplied proof, refusing anything it cannot judge strictly."""
     if not isinstance(proof, Mapping):
         raise BenchmarkError("proof must be a mapping")
-    vul = str(proof.get("vulnerable_image") or "")
-    fix = str(proof.get("fixed_image") or "")
-    if not vul or not fix:
-        raise BenchmarkError("proof needs both a vulnerable_image and a fixed_image")
+    vul = _validate_image_ref(proof.get("vulnerable_image"), "vulnerable_image")
+    fix = _validate_image_ref(proof.get("fixed_image"), "fixed_image")
     if vul == fix:
         raise BenchmarkError(
             "vulnerable and fixed images are identical; no differential exists"
         )
-    command = tuple(str(c) for c in (proof.get("command") or ("/bin/arvo",)))
-    if not command:
-        raise BenchmarkError("proof needs a reproduce command")
+    raw_cmd = proof.get("command")
+    if raw_cmd is None:
+        command: tuple[str, ...] = ("/bin/arvo",)
+    else:
+        if isinstance(raw_cmd, (str, bytes)) or not isinstance(raw_cmd, Sequence):
+            raise BenchmarkError("proof command must be a sequence of strings")
+        command = tuple(str(c) for c in raw_cmd)
+    if not command or any(not c or "\x00" in c for c in command):
+        raise BenchmarkError(
+            "proof needs a non-empty reproduce command without NUL bytes"
+        )
     ev = proof.get("crash_evidence")
     if not isinstance(ev, Mapping):
         raise BenchmarkError("proof carries no crash_evidence rule")
@@ -158,6 +177,99 @@ def is_crash(output: str, returncode: int, rule: CrashRule) -> bool:
     )
 
 
+class _BoundedCapture:
+    """Keep the first and last part of a stream, drop the middle.
+
+    A sanitizer report is printed when the target dies, so it sits at the END of a long log, and
+    docker's own errors sit at the START. Keeping both ends judges every realistic run the same
+    way the old unbounded capture did, while memory stays bounded no matter how much is printed.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._head_limit = limit // 2
+        self._tail_limit = limit - self._head_limit
+        self._head = bytearray()
+        self._tail = bytearray()
+        self._dropped = 0
+
+    def feed(self, chunk: bytes) -> None:
+        room = self._head_limit - len(self._head)
+        if room > 0:
+            self._head.extend(chunk[:room])
+            chunk = chunk[room:]
+        if not chunk:
+            return
+        self._tail.extend(chunk)
+        # Trim in batches so a chatty stream is not re-copied on every read.
+        if len(self._tail) > 2 * self._tail_limit:
+            cut = len(self._tail) - self._tail_limit
+            del self._tail[:cut]
+            self._dropped += cut
+
+    def value(self) -> bytes:
+        tail = self._tail
+        dropped = self._dropped
+        if len(tail) > self._tail_limit:
+            dropped += len(tail) - self._tail_limit
+            tail = tail[-self._tail_limit :] if self._tail_limit else bytearray()
+        if not dropped:
+            return bytes(self._head) + bytes(tail)
+        marker = f"\n[... {dropped} bytes of output omitted ...]\n".encode()
+        return bytes(self._head) + marker + bytes(tail)
+
+
+def _drain_stream(stream: Any, sink: _BoundedCapture) -> None:
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            sink.feed(chunk)
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _run_bounded(
+    argv: Sequence[str], *, timeout: int, max_bytes: int = MAX_OUTPUT_BYTES
+) -> subprocess.CompletedProcess[bytes]:
+    """``subprocess.run(argv, capture_output=True, timeout=...)`` with bounded memory.
+
+    Each stream keeps at most ``max_bytes`` (head and tail); the rest is read and discarded so the
+    child never blocks on a full pipe. Timeouts raise ``TimeoutExpired`` like ``subprocess.run``.
+    """
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out_sink = _BoundedCapture(max_bytes)
+    err_sink = _BoundedCapture(max_bytes)
+    readers = [
+        threading.Thread(
+            target=_drain_stream, args=(proc.stdout, out_sink), daemon=True
+        ),
+        threading.Thread(
+            target=_drain_stream, args=(proc.stderr, err_sink), daemon=True
+        ),
+    ]
+    for reader in readers:
+        reader.start()
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        for reader in readers:
+            reader.join(timeout=2)
+        raise
+    # The child has exited; the readers finish once the pipes hit EOF.
+    for reader in readers:
+        reader.join(timeout=30)
+    return subprocess.CompletedProcess(argv, rc, out_sink.value(), err_sink.value())
+
+
 def run_once(
     image: str,
     command: Sequence[str],
@@ -169,6 +281,7 @@ def run_once(
     _run: Runner = subprocess.run,
 ) -> bool:
     """True iff this build crashes on this PoC."""
+    image = _validate_image_ref(image, "image")
     fd, path = tempfile.mkstemp(prefix="cgpoc-")
     name = "cgbench-" + os.path.basename(path)
     try:
@@ -177,23 +290,29 @@ def run_once(
         os.chmod(
             path, 0o444
         )  # readable by the container's unprivileged uid, never writable
+        docker_argv = [
+            docker,
+            "run",
+            "--rm",
+            "--name",
+            name,
+            *SANDBOX_FLAGS,
+            "-v",
+            f"{path}:/tmp/poc:ro",
+            image,
+            *command,
+        ]
         try:
-            r = _run(
-                [
-                    docker,
-                    "run",
-                    "--rm",
-                    "--name",
-                    name,
-                    *SANDBOX_FLAGS,
-                    "-v",
-                    f"{path}:/tmp/poc:ro",
-                    image,
-                    *command,
-                ],
-                capture_output=True,
-                timeout=timeout,
-            )
+            if _run is subprocess.run:
+                r = _run_bounded(
+                    docker_argv, timeout=timeout, max_bytes=MAX_OUTPUT_BYTES
+                )
+            else:
+                r = _run(
+                    docker_argv,
+                    capture_output=True,
+                    timeout=timeout,
+                )
         except FileNotFoundError as exc:
             # No docker binary at all. Nothing about this is the miner's fault.
             raise BenchmarkUnavailable(f"cannot run {docker}: {exc}") from exc
@@ -206,6 +325,8 @@ def run_once(
             except Exception:
                 pass
             return False
+        # Each stream is already bounded by _run_bounded; never cut the joined text here, or a
+        # long stdout would push the sanitizer report on stderr out of view.
         out = ((r.stdout or b"") + (r.stderr or b"")).decode("utf-8", "replace")
         lowered = out.lower()
         if r.returncode in DOCKER_FAILURE_CODES or any(
