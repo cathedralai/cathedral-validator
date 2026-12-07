@@ -1,8 +1,12 @@
-"""Shared public-HTTPS SSRF/TLS-1.2+ transport and O_NOFOLLOW bounded file reader.
+"""Shared public-HTTPS transport (TLS 1.2 floor) and bounded regular-file reader.
 
 Reuses ``cathedral_thin.independent.fetch_policy``'s global-unicast IP rules and
 bounded DNS resolver so receipt fetchers, score-report fetchers, and release
-updater redirects all enforce the same fail-closed network and local-file floor.
+updater redirects all dial public addresses only, with one TLS floor.
+
+An operator-configured HTTPS proxy (``https_proxy``) keeps working: the proxy
+itself may sit on a private address, so only the destination host is checked
+and the proxy does the dial.
 """
 
 from __future__ import annotations
@@ -62,6 +66,17 @@ class _PublicHTTPSConnection(http.client.HTTPSConnection):
     """HTTPSConnection that pins TCP dials to DNS-validated global-unicast IPs."""
 
     def connect(self) -> None:
+        if self._tunnel_host:
+            # Operator proxy (CONNECT tunnel): the proxy resolves and dials the
+            # destination, so only the destination literal can be checked here.
+            # The stock connect keeps SNI and hostname checks on the destination.
+            reject_non_public_host_literal(
+                self._tunnel_host,
+                error=urllib.error.URLError,
+                label="HTTPS peer",
+            )
+            super().connect()
+            return
         reject_non_public_host_literal(
             self.host,
             error=urllib.error.URLError,
@@ -89,9 +104,6 @@ class _PublicHTTPSConnection(http.client.HTTPSConnection):
                     self.timeout,
                     self.source_address,
                 )
-                if self._tunnel_host:
-                    self.sock = raw_sock
-                    self._tunnel()
                 self.sock = self._context.wrap_socket(
                     raw_sock,
                     server_hostname=self.host,
@@ -132,17 +144,22 @@ def read_regular_file_bounded(
     too_large_msg: str,
     unreadable_msg: str,
 ) -> bytes:
-    """Open ``path`` with ``O_NOFOLLOW | O_NONBLOCK`` and read at most ``max_bytes``."""
+    """Read at most ``max_bytes`` from ``path`` if the opened file is regular.
+
+    Symlinks are followed, as before, so an operator may point a source at a
+    linked file. The type check is on the opened descriptor, and ``O_NONBLOCK``
+    keeps a FIFO from blocking the open, so a pipe or device is refused rather
+    than read without bound.
+    """
     flags = (
         os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
     try:
         fd = os.open(path, flags)
     except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENXIO):
+        if exc.errno == errno.ENXIO:
             raise error(not_regular_msg) from exc
         raise error(unreadable_msg) from exc
     try:

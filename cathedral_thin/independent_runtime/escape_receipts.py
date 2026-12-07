@@ -43,15 +43,14 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from .direct_contract import ESCAPE_FEED_DEFAULT_SOURCE, DirectValidatorError
 from .public_https import (
     PublicHttpsHandler,
     read_regular_file_bounded,
     reject_non_public_host_literal,
 )
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-
-from .direct_contract import ESCAPE_FEED_DEFAULT_SOURCE, DirectValidatorError
 
 ESCAPE_RECEIPTS_SOURCE_ENV = "CATHEDRAL_ESCAPE_RECEIPTS_SOURCE"
 ESCAPE_WEIGHT_FRACTION_ENV = "CATHEDRAL_ESCAPE_WEIGHT_FRACTION"
