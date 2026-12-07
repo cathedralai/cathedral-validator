@@ -267,11 +267,39 @@ def _seed_secret_fingerprint() -> str:
 # Per-miner instance set generation
 # --------------------------------------------------------------------------
 
+# item_meta() keeps whole CNF bodies (about 25 KB each at the shipped 400-var
+# shape), so the entry count is what bounds RSS. The old 200_000 bound let the
+# cache reach about 5 GB. 16_384 holds one full default page (50 items, the
+# CATHEDRAL_PERMINER_MAX_PAGE_LIMIT default) for every one of the 256 subnet
+# UIDs (12_800 items) with headroom, at about 410 MB worst case. Override with
+# CATHEDRAL_V2_ITEM_META_CACHE_MAXSIZE (any integer >= 1, read at import).
+_ITEM_META_CACHE_MAXSIZE_DEFAULT = 16_384
+_ITEM_META_CACHE_MAXSIZE_ENV = "CATHEDRAL_V2_ITEM_META_CACHE_MAXSIZE"
+
+
+def _configured_item_meta_maxsize() -> int:
+    raw = os.environ.get(_ITEM_META_CACHE_MAXSIZE_ENV, "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 1:
+                return val
+        except ValueError:
+            pass
+    return _ITEM_META_CACHE_MAXSIZE_DEFAULT
+
+
+_ITEM_META_CACHE_MAXSIZE = _configured_item_meta_maxsize()
+
+
 @lru_cache(maxsize=4096)
 def _gen_cached(hotkey: str, epoch: int, tier: int, seq: int,
-                method: str, n_vars: int, n_clauses: int) -> tuple[str, list[int]]:
+                method: str, n_vars: int, n_clauses: int,
+                seed_fingerprint: str = "") -> tuple[str, list[int]]:
     """Deterministic generation, memoized so repeated fetch/verify of the same
-    instance doesn't regenerate. Bounded LRU keeps memory in check."""
+    instance doesn't regenerate. Bounded LRU keeps memory in check and keys on
+    the seed fingerprint so secret rotations never return stale CNFs."""
+    del seed_fingerprint  # part of the LRU cache key
     seed = instance_seed(hotkey, epoch, tier, seq)
     return gen_planted_3sat(seed, n_vars, n_clauses, method=method)
 
@@ -338,33 +366,71 @@ def generate_instance(hotkey: str, epoch: int, tier: int, seq: int) -> tuple[str
 
     n_vars, n_clauses = shape_for(tier)
     cnf_text, planted = _gen_cached(hotkey, epoch, tier, seq,
-                                    method_for(tier), n_vars, n_clauses)
+                                    method_for(tier), n_vars, n_clauses,
+                                    _seed_secret_fingerprint())
     cid = instance_id(hotkey, epoch, tier, seq)
     return cid, cnf_text, planted
 
 
-@lru_cache(maxsize=200_000)
-def item_meta(hotkey: str, epoch: int, tier: int, seq: int) -> tuple[str, str, int, bool, str]:
-    """Return per-item data the challenges page needs, plus the CNF body:
-    (challenge_id, cnf_sha256, nvars, is_real, cnf_text).
-
-    IMMUTABLE for a (hotkey, epoch, tier, seq), so memoized — a warm page skips
-    the expensive parse_cnf + sha256 and only mints the (time-bound) token,
-    removing the per-request CPU peg that starved the worker threadpool under a
-    challenges flood. The caller still bakes cnf_text into v2_cnf_store (an
-    idempotent INSERT OR IGNORE, so re-baking a warm item is a cheap no-op) so the
-    verify worker reads the store instead of regenerating. The token is NOT cached
-    (it carries expires_at/not_before and must be minted fresh).
-
-    is_real == (planted is None) so callers derive the kind label without
-    re-running the source predicate.
-    """
-    import hashlib
+@lru_cache(maxsize=_ITEM_META_CACHE_MAXSIZE)
+def _item_meta_cached(
+    hotkey: str,
+    epoch: int,
+    tier: int,
+    seq: int,
+    method: str,
+    n_vars: int,
+    n_clauses: int,
+    real_fraction: float,
+    challenge_source: str,
+    seed_fingerprint: str,
+) -> tuple[str, str, int, bool, str]:
+    del method, n_vars, n_clauses, real_fraction, challenge_source, seed_fingerprint
     cid, cnf_text, planted = generate_instance(hotkey, epoch, tier, seq)
     sha = hashlib.sha256(cnf_text.encode("utf-8")).hexdigest()
     from ..dimacs import parse_cnf
     nvars, _clauses = parse_cnf(cnf_text)
     return cid, sha, nvars, (planted is None), cnf_text
+
+
+def item_meta(hotkey: str, epoch: int, tier: int, seq: int) -> tuple[str, str, int, bool, str]:
+    """Return per-item data the challenges page needs, plus the CNF body:
+    (challenge_id, cnf_sha256, nvars, is_real, cnf_text).
+
+    IMMUTABLE for a (hotkey, epoch, tier, seq) under one configuration, so
+    memoized: a warm page skips the expensive parse_cnf + sha256 and only mints
+    the (time-bound) token, removing the per-request CPU peg that starved the
+    worker threadpool under a challenges flood. The caller still bakes cnf_text
+    into v2_cnf_store (an idempotent INSERT OR IGNORE, so re-baking a warm item
+    is a cheap no-op) so the verify worker reads the store instead of
+    regenerating. The token is NOT cached (it carries expires_at/not_before and
+    must be minted fresh).
+
+    The cache is bounded (_ITEM_META_CACHE_MAXSIZE entries) and keyed on every
+    input generate_instance() reads (method, shape, real_fraction,
+    challenge_source, seed secret fingerprint), so it can never return a body
+    that generate_instance() would not produce right now.
+
+    is_real == (planted is None) so callers derive the kind label without
+    re-running the source predicate.
+    """
+    n_vars, n_clauses = shape_for(tier)
+    return _item_meta_cached(
+        hotkey,
+        epoch,
+        tier,
+        seq,
+        method_for(tier),
+        n_vars,
+        n_clauses,
+        _real_fraction(),
+        real_corpus.challenge_source(),
+        _seed_secret_fingerprint(),
+    )
+
+
+item_meta.cache_clear = _item_meta_cached.cache_clear  # type: ignore[attr-defined]
+item_meta.cache_info = _item_meta_cached.cache_info  # type: ignore[attr-defined]
 
 
 def miner_instance_set(
