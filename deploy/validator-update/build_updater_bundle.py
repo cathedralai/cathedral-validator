@@ -70,6 +70,7 @@ EXAMPLE_ASSETS = frozenset(
         "direct.env.example",
         "identity.env.example",
         "sn94-snp-policy.json",
+        "sn94-tdx-measurement-policy.json",
         "update.env.example",
     }
 )

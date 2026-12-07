@@ -1,6 +1,8 @@
-"""The installer accepts exactly two bootstrap asset sets: with and without the
-shipped SN94 SNP policy. Bootstrap sequence 4 and earlier predate the policy;
-the Docker image still installs sequence 4 until sequence 5 is published."""
+"""The installer accepts exact reviewed bootstrap asset sets:
+- current: shipped SN94 SNP policy + shipped SN94 TDX shadow measurement policy
+- pre-TDX (sequences 5-6): shipped SN94 SNP policy only
+- legacy (sequence 4 and earlier): neither shipped policy
+"""
 
 from __future__ import annotations
 
@@ -32,19 +34,36 @@ def _records(paths: set[str]) -> list[dict[str, object]]:
     ]
 
 
-def test_current_set_carries_the_shipped_policy() -> None:
+def test_current_set_carries_shipped_snp_and_tdx_policies() -> None:
     assert "payload/examples/sn94-snp-policy.json" in installer.EXPECTED_NON_WHEEL_PATHS
+    assert (
+        "payload/examples/sn94-tdx-measurement-policy.json"
+        in installer.EXPECTED_NON_WHEEL_PATHS
+    )
     parsed = installer._manifest_records(
         _records(set(installer.EXPECTED_NON_WHEEL_PATHS))
     )
     assert "payload/examples/sn94-snp-policy.json" in parsed
+    assert "payload/examples/sn94-tdx-measurement-policy.json" in parsed
 
 
-def test_legacy_set_without_the_policy_is_still_accepted() -> None:
+def test_pre_tdx_set_with_snp_policy_only_is_still_accepted() -> None:
+    pre_tdx = set(installer.PRE_TDX_NON_WHEEL_PATHS)
+    assert "payload/examples/sn94-snp-policy.json" in pre_tdx
+    assert "payload/examples/sn94-tdx-measurement-policy.json" not in pre_tdx
+    assert pre_tdx == set(installer.EXPECTED_NON_WHEEL_PATHS) - {
+        "payload/examples/sn94-tdx-measurement-policy.json"
+    }
+    installer._manifest_records(_records(pre_tdx))
+
+
+def test_legacy_set_without_shipped_policies_is_still_accepted() -> None:
     legacy = set(installer.LEGACY_NON_WHEEL_PATHS)
     assert "payload/examples/sn94-snp-policy.json" not in legacy
+    assert "payload/examples/sn94-tdx-measurement-policy.json" not in legacy
     assert legacy == set(installer.EXPECTED_NON_WHEEL_PATHS) - {
-        "payload/examples/sn94-snp-policy.json"
+        "payload/examples/sn94-snp-policy.json",
+        "payload/examples/sn94-tdx-measurement-policy.json",
     }
     installer._manifest_records(_records(legacy))
 
@@ -54,6 +73,7 @@ def test_legacy_set_without_the_policy_is_still_accepted() -> None:
     [
         "payload/examples/direct.env.example",
         "payload/operator/cathedral-validator-setup",
+        "payload/examples/sn94-snp-policy.json",
     ],
 )
 def test_any_other_missing_asset_is_refused(drop: str) -> None:

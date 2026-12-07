@@ -90,6 +90,7 @@ EXAMPLE_ASSETS = frozenset(
         "direct.env.example",
         "identity.env.example",
         "sn94-snp-policy.json",
+        "sn94-tdx-measurement-policy.json",
         "update.env.example",
     }
 )
@@ -99,10 +100,16 @@ OPERATOR_ASSETS = frozenset(
         "cathedral-validator-status",
     }
 )
-# Bootstraps up to sequence 4 were signed before the shipped SN94 policy
-# existed. Each set below is exact: a bundle must carry one of them whole.
+# Bootstraps up to sequence 4 predated the shipped SN94 SNP policy, and
+# sequences 5-6 predated the shipped SN94 TDX measurement shadow policy.
+# Each set below is exact: a bundle must carry one of them whole.
 SHIPPED_POLICY_ASSET = "sn94-snp-policy.json"
-LEGACY_EXAMPLE_ASSETS = EXAMPLE_ASSETS - {SHIPPED_POLICY_ASSET}
+SHIPPED_TDX_POLICY_ASSET = "sn94-tdx-measurement-policy.json"
+PRE_TDX_EXAMPLE_ASSETS = EXAMPLE_ASSETS - {SHIPPED_TDX_POLICY_ASSET}
+LEGACY_EXAMPLE_ASSETS = EXAMPLE_ASSETS - {
+    SHIPPED_POLICY_ASSET,
+    SHIPPED_TDX_POLICY_ASSET,
+}
 
 
 def _expected_non_wheel_paths(examples: frozenset[str]) -> frozenset[str]:
@@ -120,7 +127,13 @@ def _expected_non_wheel_paths(examples: frozenset[str]) -> frozenset[str]:
 
 
 EXPECTED_NON_WHEEL_PATHS = _expected_non_wheel_paths(EXAMPLE_ASSETS)
+PRE_TDX_NON_WHEEL_PATHS = _expected_non_wheel_paths(PRE_TDX_EXAMPLE_ASSETS)
 LEGACY_NON_WHEEL_PATHS = _expected_non_wheel_paths(LEGACY_EXAMPLE_ASSETS)
+VALID_NON_WHEEL_PATH_SETS = (
+    EXPECTED_NON_WHEEL_PATHS,
+    PRE_TDX_NON_WHEEL_PATHS,
+    LEGACY_NON_WHEEL_PATHS,
+)
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 SignatureVerifier = Callable[[bytes, bytes, bytes], None]
@@ -460,10 +473,7 @@ def _manifest_records(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]
         parsed[path] = record
     non_wheels = {path for path in parsed if not path.startswith("payload/wheelhouse/")}
     wheels = {path for path in parsed if path.startswith("payload/wheelhouse/")}
-    if (
-        non_wheels not in (EXPECTED_NON_WHEEL_PATHS, LEGACY_NON_WHEEL_PATHS)
-        or not wheels
-    ):
+    if non_wheels not in VALID_NON_WHEEL_PATH_SETS or not wheels:
         raise InstallRefused("manifest does not contain the fixed bootstrap asset set")
     if any(
         PurePosixPath(path).parent != PurePosixPath("payload/wheelhouse")

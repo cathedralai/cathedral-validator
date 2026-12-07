@@ -1020,3 +1020,120 @@ def test_the_image_formula_matches_the_verifiers_contract_vector():
     )
     with pytest.raises(ValueError):
         reference_image_measurement(fields[:-1])
+
+
+def test_shipped_sn94_tdx_policy_is_valid_shadow_and_non_burning(monkeypatch, tmp_path):
+    """Positive control: shipped TDX policy loads cleanly in shadow mode,
+    contains no fabricated hashes, records observed measurements, and does
+    not burn honest TDX miners."""
+
+    from pathlib import Path
+
+    shipped = (
+        Path(__file__).resolve().parents[2]
+        / "deploy"
+        / "validator-update"
+        / "sn94-tdx-measurement-policy.json"
+    )
+    staged = tmp_path / "sn94-tdx-measurement-policy.json"
+    staged.write_bytes(shipped.read_bytes())
+    staged.chmod(0o644)
+    policy = load_tdx_measurement_policy(staged)
+    assert policy.mode == "shadow"
+    assert policy.enforced is False
+    assert policy.allowed_measurements == frozenset()
+    rows, plan, _result = _round(monkeypatch, policy, markers=(1, 2))
+    assert plan.raw_scores == ((fd.BOB_AXON.uid, 2),)
+    assert rows[FLEET[0]]["measurement"] == GOOD
+    assert rows[FLEET[0]]["measurement_allowed"] is False
+
+
+def test_tdx_mode_override_rolls_back_enforce_to_shadow_and_refuses_typos(
+    monkeypatch, tmp_path, capsys
+):
+    """Emergency rollback override downgrades enforce -> shadow cleanly, and
+    rejects unknown override values fail-closed."""
+
+    path = _policy_file(
+        tmp_path,
+        {
+            "schema": POLICY_SCHEMA,
+            "mode": "enforce",
+            "allowed_measurements": [GOOD],
+        },
+        name="enforce.json",
+    )
+    monkeypatch.setenv(TDX_MEASUREMENT_POLICY_ENV, str(path))
+    monkeypatch.setenv(tdx_measurement.TDX_MEASUREMENT_MODE_OVERRIDE_ENV, "shadow")
+    policy = direct_validator._tdx_measurement_policy_from_environment()
+    assert policy is not None
+    assert policy.mode == "shadow"
+    assert policy.enforced is False
+    assert policy.allowed_measurements == frozenset({GOOD})
+    event = json.loads(capsys.readouterr().out.strip())["tdx_measurement_policy"]
+    assert event["status"] == "LOADED"
+    assert event["mode"] == "shadow"
+    assert event["mode_override"] == "shadow"
+    assert event["policy_file_mode"] == "enforce"
+
+    # Negative control: unknown override value must refuse to start
+    monkeypatch.setenv(tdx_measurement.TDX_MEASUREMENT_MODE_OVERRIDE_ENV, "off")
+    with pytest.raises(SystemExit, match="override refused"):
+        direct_validator._tdx_measurement_policy_from_environment()
+
+
+def _shipped_policy(tmp_path):
+    from pathlib import Path
+
+    shipped = (
+        Path(__file__).resolve().parents[2]
+        / "deploy"
+        / "validator-update"
+        / "sn94-tdx-measurement-policy.json"
+    )
+    staged = tmp_path / "shipped-tdx-measurement-policy.json"
+    staged.write_bytes(shipped.read_bytes())
+    staged.chmod(0o644)
+    return load_tdx_measurement_policy(staged)
+
+
+def _weights(plan):
+    return json.dumps(
+        {
+            "raw_scores": plan.raw_scores,
+            "machine_ids_by_uid": plan.machine_ids_by_uid,
+            "wire_uids": plan.wire_uids,
+            "wire_weights": plan.wire_weights,
+            "kwargs": plan.kwargs(),
+        },
+        sort_keys=True,
+        default=list,
+    ).encode()
+
+
+def test_shipped_policy_leaves_weights_byte_identical_to_no_policy(
+    monkeypatch, tmp_path
+):
+    """The shipped policy is shadow only: the written vector is byte for byte
+    what a validator with no TDX policy (today's default) writes."""
+
+    _rows, baseline, _result = _round(monkeypatch, None)
+    _rows, shipped, _result = _round(monkeypatch, _shipped_policy(tmp_path))
+
+    assert baseline.raw_scores == ((fd.BOB_AXON.uid, 2),)
+    assert _weights(shipped) == _weights(baseline)
+
+
+def test_shipped_policy_switched_to_enforce_changes_weights(monkeypatch, tmp_path):
+    """Control for the test above: the same list under enforce does change the
+    vector, so the comparison can see a scoring change."""
+
+    _rows, baseline, _result = _round(monkeypatch, None)
+    enforced = dataclasses.replace(_shipped_policy(tmp_path), mode="enforce")
+    _rows, plan, _result = _round(monkeypatch, enforced)
+
+    assert plan.raw_scores == ((fd.BOB_AXON.uid, 0),)
+    assert _weights(plan) != _weights(baseline)
+    assert plan.wire_uids != baseline.wire_uids or (
+        plan.wire_weights != baseline.wire_weights
+    )

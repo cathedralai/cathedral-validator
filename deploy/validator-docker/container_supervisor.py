@@ -31,6 +31,9 @@ SNP_SOURCE = Path("/etc/cathedral/snp-policy.json")
 SNP_DEST = Path("/etc/cathedral-validator/snp-policy.json")
 TDX_SOURCE = Path("/etc/cathedral/tdx-measurement-policy.json")
 TDX_DEST = Path("/etc/cathedral-validator/tdx-measurement-policy.json")
+SHIPPED_TDX_POLICY = Path(
+    "/usr/local/share/cathedral-validator-updater/examples/sn94-tdx-measurement-policy.json"
+)
 ETC = Path("/etc/cathedral-validator")
 IDENTITY_FILE = ETC / "identity.env"
 DIRECT_ENV = ETC / "direct.env"
@@ -332,6 +335,8 @@ class Supervisor:
         copy_owned_file(SNP_SOURCE, SNP_DEST, uid=0, gid=0, mode=0o644)
         if TDX_SOURCE.is_file():
             copy_owned_file(TDX_SOURCE, TDX_DEST, uid=0, gid=0, mode=0o644)
+        elif SHIPPED_TDX_POLICY.is_file():
+            copy_owned_file(SHIPPED_TDX_POLICY, TDX_DEST, uid=0, gid=0, mode=0o644)
         baked = load_image_bootstrap()
         first_install = is_first_install(VOLUME_ROOT / "update")
         check_bootstrap_expiry(

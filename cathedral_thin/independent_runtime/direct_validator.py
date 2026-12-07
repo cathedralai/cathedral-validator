@@ -109,6 +109,8 @@ from .snp_production import SnpProductionError, SnpProductionVerifier, load_snp_
 from .snp_roster import SnpRosterExport, snp_roster_from_environment
 from . import tdx_measurement
 from .tdx_measurement import (
+    TDX_MEASUREMENT_MODE_OVERRIDE_ENV,
+    TDX_MEASUREMENT_MODE_OVERRIDES,
     TDX_MEASUREMENT_POLICY_ENV,
     TdxMeasurementPolicy,
     TdxMeasurementPolicyError,
@@ -1929,20 +1931,29 @@ def _tdx_measurement_policy_from_environment() -> TdxMeasurementPolicy | None:
         policy = load_tdx_measurement_policy(path)
     except TdxMeasurementPolicyError as exc:
         raise SystemExit(f"TDX measurement policy refused: {exc}") from exc
+    mode_override = os.environ.get(TDX_MEASUREMENT_MODE_OVERRIDE_ENV, "").strip()
+    policy_file_mode = policy.mode
+    if mode_override:
+        if mode_override not in TDX_MEASUREMENT_MODE_OVERRIDES:
+            raise SystemExit(
+                f"TDX measurement policy override refused: "
+                f"{TDX_MEASUREMENT_MODE_OVERRIDE_ENV} must be 'shadow'"
+            )
+        policy = dataclasses.replace(policy, mode=mode_override)
     source = read_policy_source(path, policy)
     if source.matches:
         policy = dataclasses.replace(policy, registry_release=source.registry_release)
-    _print_event(
-        {
-            "tdx_measurement_policy": {
-                "status": "LOADED",
-                "mode": policy.mode,
-                "digest": policy.digest,
-                "allowed_measurements": len(policy.allowed_measurements),
-                **source.event_fields(),
-            }
-        }
-    )
+    event_fields: dict[str, Any] = {
+        "status": "LOADED",
+        "mode": policy.mode,
+        "digest": policy.digest,
+        "allowed_measurements": len(policy.allowed_measurements),
+        **source.event_fields(),
+    }
+    if mode_override:
+        event_fields["mode_override"] = mode_override
+        event_fields["policy_file_mode"] = policy_file_mode
+    _print_event({"tdx_measurement_policy": event_fields})
     return policy
 
 
