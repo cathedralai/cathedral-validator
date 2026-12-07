@@ -46,6 +46,11 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .direct_contract import ESCAPE_FEED_DEFAULT_SOURCE, DirectValidatorError
+from .public_https import (
+    PublicHttpsHandler,
+    read_regular_file_bounded,
+    reject_non_public_host_literal,
+)
 
 ESCAPE_RECEIPTS_SOURCE_ENV = "CATHEDRAL_ESCAPE_RECEIPTS_SOURCE"
 ESCAPE_WEIGHT_FRACTION_ENV = "CATHEDRAL_ESCAPE_WEIGHT_FRACTION"
@@ -627,6 +632,11 @@ def _require_source(source: str) -> None:
             raise EscapeReceiptError(
                 "escape receipt URL must be HTTPS with no userinfo, query or fragment"
             )
+        reject_non_public_host_literal(
+            parts.hostname,
+            error=EscapeReceiptError,
+            label="escape receipt URL",
+        )
         return
     if "://" in source or not Path(source).is_absolute():
         raise EscapeReceiptError(
@@ -702,7 +712,9 @@ def _fetch_https(
         },
         method="GET",
     )
-    open_request = opener or urllib.request.build_opener(_NoRedirect()).open
+    open_request = (
+        opener or urllib.request.build_opener(_NoRedirect(), PublicHttpsHandler()).open
+    )
     try:
         with open_request(request, timeout=_feed_remaining(deadline)) as response:
             _feed_remaining(deadline)
@@ -789,11 +801,15 @@ def load_receipt_feed(
     _feed_remaining(deadline)
     if not source.startswith("https://"):
         path = Path(source)
-        if not path.is_file():
-            raise EscapeReceiptError("escape receipt source is not a regular file")
         _feed_remaining(deadline)
-        with path.open("rb") as handle:
-            raw = handle.read(MAX_FEED_BYTES + 1)
+        raw = read_regular_file_bounded(
+            path,
+            max_bytes=MAX_FEED_BYTES,
+            error=EscapeReceiptError,
+            not_regular_msg="escape receipt source is not a regular file",
+            too_large_msg="escape receipt feed is too large",
+            unreadable_msg="escape receipt source is not a regular file",
+        )
         _feed_remaining(deadline)
         document, _ignored = _decode_feed_document(raw)
         _feed_remaining(deadline)
