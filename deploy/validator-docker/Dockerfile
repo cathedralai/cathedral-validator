@@ -22,6 +22,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         --home-dir /var/lib/cathedral-validator \
         --shell /usr/sbin/nologin \
         cathedral-validator \
+    && useradd --system --uid 911 --gid nogroup \
+        --home-dir /var/lib/cathedral/update \
+        --shell /usr/sbin/nologin \
+        cathedral-updater \
     && mkdir -p /var/lib/cathedral /run/cathedral
 
 # Build context is the repository root. The installer module is loaded as a

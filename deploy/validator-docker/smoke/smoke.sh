@@ -202,6 +202,16 @@ if [ "$mode_uid" != "400 910" ]; then
 fi
 docker exec -u cathedral-validator "$name" \
   cat /run/cathedral-validator-wallet/validator/hotkeys/default >/dev/null
+if docker exec -u cathedral-updater "$name" \
+  cat /run/cathedral-validator-wallet/validator/hotkeys/default >/dev/null 2>&1; then
+  echo "cathedral-updater must not read the validator hotkey copy" >&2
+  exit 1
+fi
+if docker exec -u cathedral-updater "$name" \
+  cat /run/secrets/hotkey >/dev/null 2>&1; then
+  echo "cathedral-updater must not read /run/secrets/hotkey" >&2
+  exit 1
+fi
 if docker exec "$name" /usr/bin/setpriv \
   --inh-caps=-dac_override,-dac_read_search \
   --ambient-caps=-dac_override,-dac_read_search \
@@ -213,6 +223,7 @@ if docker exec "$name" /usr/bin/setpriv \
 fi
 
 record="$(docker exec "$name" cat /var/lib/cathedral/update/smoke-updater.json)"
+printf '%s\n' "$record" | grep -F -q '"uid":911'
 printf '%s\n' "$record" | grep -F -q '"install_root":"/var/lib/cathedral/releases"'
 printf '%s\n' "$record" | grep -F -q '"state_root":"/var/lib/cathedral/update"'
 printf '%s\n' "$record" | grep -F -q '"reconcile_boot":true'

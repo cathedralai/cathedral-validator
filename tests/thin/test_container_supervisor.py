@@ -671,3 +671,240 @@ def test_readme_docker_command_matches_the_supervisor_mounts() -> None:
     assert "SN39" not in guide
     assert "\u2014" not in guide
     assert "\u2013" not in guide
+
+
+def test_dockerfile_defines_separate_cathedral_updater_user() -> None:
+    dockerfile = (ROOT / "deploy" / "validator-docker" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    assert "cathedral-validator" in dockerfile
+    assert "cathedral-updater" in dockerfile
+    assert "--uid 911" in dockerfile
+
+
+def test_run_updater_drops_to_unprivileged_updater_uid_with_zero_caps(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    spawned: list[list[str]] = []
+
+    class FakeProc:
+        returncode = 0
+
+        def poll(self) -> int:
+            return 0
+
+    def fake_spawn(cmd, **_kwargs):
+        spawned.append(list(cmd))
+        return FakeProc()
+
+    monkeypatch.setattr(supervisor, "VOLUME_ROOT", tmp_path)
+    monkeypatch.setattr(
+        supervisor,
+        "load_image_bootstrap",
+        lambda _path=None: {
+            "stable_metadata_url": "https://example.test/stable.json",
+            "stable_minimum_sequence": 1,
+            "stable_metadata_sha256": "ab" * 32,
+        },
+    )
+    instance = supervisor.Supervisor(expected_hotkey="5Expected", spawn=fake_spawn)
+    monkeypatch.setattr(instance, "updater_uid_gid", lambda: (911, 65534))
+    instance._run_updater(first_install=False, reconcile=True)
+
+    assert len(spawned) == 1
+    cmd = spawned[0]
+    assert cmd[0] == str(supervisor.SETPRIV)
+    assert "--reuid=911" in cmd
+    assert "--regid=65534" in cmd
+    assert "--clear-groups" in cmd
+    assert "--inh-caps=-all" in cmd
+    assert "--ambient-caps=-all" in cmd
+    assert "--bounding-set=-all" in cmd
+    assert str(supervisor.CONTAINER_UPDATE) in cmd
+
+
+def test_container_update_refuses_to_run_as_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(container_update.os, "geteuid", lambda: 0)
+    with pytest.raises(SystemExit) as exc_info:
+        container_update.main(
+            [
+                f"--identity-file={tmp_path / 'identity.env'}",
+                f"--install-root={tmp_path / 'releases'}",
+                f"--state-root={tmp_path / 'update'}",
+                f"--container-service-control={tmp_path / 'service.sock'}",
+                "--reconcile-boot",
+            ]
+        )
+    assert exc_info.value.code == 2
+
+
+def test_container_journal_bridge_end_to_end_bootstrap_update_reconcile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Positive + negative control: real SCM_RIGHTS bridge runs full update lifecycle
+    while refusing arbitrary verbs and non-idle journals."""
+
+    uid = os.geteuid()
+    gid = os.getegid()
+    validator_home = tmp_path / "validator"
+    validator_home.mkdir(mode=0o700)
+    install = tmp_path / "releases"
+    state = tmp_path / "update"
+    install.mkdir(mode=0o755)
+    state.mkdir(mode=0o700)
+    os.chmod(install, 0o755)
+    os.chmod(state, 0o700)
+    identity = tmp_path / "identity.env"
+    identity.write_text(
+        "CATHEDRAL_VALIDATOR_EXPECTED_HOTKEY=5BridgeUpdateTest\n",
+        encoding="ascii",
+    )
+    os.chmod(identity, 0o600)
+    socket_path = tmp_path / "service.sock"
+
+    monkeypatch.setattr(supervisor, "VALIDATOR_HOME", validator_home)
+    monkeypatch.setattr(supervisor, "IDENTITY_FILE", identity)
+    monkeypatch.setattr(supervisor, "CONTROL_SOCKET", socket_path)
+    monkeypatch.setattr(supervisor, "SUPERVISOR_STATE", tmp_path / "supervisor.json")
+
+    restarts: list[str] = []
+    instance = supervisor.Supervisor(expected_hotkey="5BridgeUpdateTest")
+    monkeypatch.setattr(instance, "validator_uid_gid", lambda: (uid, gid))
+    monkeypatch.setattr(
+        instance,
+        "start_validator",
+        lambda: restarts.append("restart"),
+    )
+    instance._listen()
+    stop_event = threading.Event()
+
+    def serve() -> None:
+        while not stop_event.is_set():
+            instance.accept_control()
+            time.sleep(0.01)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        bridge = container_update.ContainerJournalBridge(socket_path, timeout_seconds=5.0)
+        # Positive control: identity FD transferred over SCM_RIGHTS validates cleanly
+        id_fd = bridge.open_identity()
+        try:
+            loaded_hotkey = updater_module.load_expected_hotkey_identity_fd(
+                id_fd, expected_uid=uid
+            )
+        finally:
+            os.close(id_fd)
+        assert loaded_hotkey == "5BridgeUpdateTest"
+
+        # Negative control: arbitrary/path verbs are refused by the control socket
+        with pytest.raises(UpdateRefused, match="failed"):
+            container_update._control_rpc(
+                socket_path, "open /run/secrets/hotkey", expect_fd=True
+            )
+
+        private = Ed25519PrivateKey.generate()
+        first_archive = updater_fixture._archive()
+        first_metadata = updater_fixture._stable_metadata(
+            private,
+            sequence=1,
+            archive=first_archive,
+            tree=updater_fixture._tree_digest(tmp_path, first_archive, name="b-tree-1"),
+        )
+        second_archive = updater_fixture._archive(marker_path=tmp_path / "b-second")
+        second_metadata = updater_fixture._stable_metadata(
+            private,
+            sequence=2,
+            archive=second_archive,
+            tree=updater_fixture._tree_digest(
+                tmp_path, second_archive, name="b-tree-2"
+            ),
+            version="1.2.4",
+        )
+        payloads = {"metadata": first_metadata, "archive": first_archive}
+
+        def fetcher(url: str, _maximum: int) -> bytes:
+            return payloads["metadata"] if url.endswith(".json") else payloads["archive"]
+
+        updater = SignedReleaseUpdater(
+            install_root=install,
+            state_root=state,
+            expected_hotkey="5BridgeUpdateTest",
+            journal_scope_root=validator_home / supervisor.JOURNAL_SCOPE_RELATIVE,
+            expected_uid=uid,
+            fetcher=fetcher,
+            service_restarter=container_update._socket_restarter(socket_path),
+            journal_bridge=bridge,
+        )
+        arguments = {
+            "metadata_url": "https://releases.example/stable.json",
+            "channel": "stable",
+            "public_key": private.public_key(),
+            "pause_file": state / "pause",
+            "minimum_sequence": 1,
+            "cycle_wait_seconds": 1.0,
+            "operation_timeout_seconds": 30,
+        }
+
+        previous_umask = os.umask(0o077)
+        try:
+            assert (
+                updater.bootstrap(
+                    **arguments,
+                    validator_uid=uid,
+                    validator_gid=gid,
+                    first_install_metadata_sha256=hashlib.sha256(
+                        first_metadata
+                    ).hexdigest(),
+                )
+                == "ACTIVATED"
+            )
+            payloads["metadata"] = second_metadata
+            payloads["archive"] = second_archive
+            assert updater.update(**arguments) == "ACTIVATED"
+            assert (
+                updater.reconcile_boot(
+                    cycle_wait_seconds=1.0, operation_timeout_seconds=5
+                )
+                == "RECONCILED"
+            )
+            assert len(restarts) >= 2
+
+            # Negative control: non-idle journal must still block updates over the bridge
+            journal_file = instance._journal_path()
+            journal_file.write_text(
+                json.dumps(
+                    {
+                        "schema": "cathedral_direct_validator_state_v1",
+                        "pending": {"phase": "submitted"},
+                        "last_attempt": None,
+                    }
+                )
+                + "\n",
+                encoding="ascii",
+            )
+            os.chmod(journal_file, 0o600)
+            third_archive = updater_fixture._archive(marker_path=tmp_path / "b-third")
+            third_metadata = updater_fixture._stable_metadata(
+                private,
+                sequence=3,
+                archive=third_archive,
+                tree=updater_fixture._tree_digest(
+                    tmp_path, third_archive, name="b-tree-3"
+                ),
+                version="1.2.5",
+            )
+            payloads["metadata"] = third_metadata
+            payloads["archive"] = third_archive
+            with pytest.raises(UpdateRefused, match="unresolved or ambiguous"):
+                updater.update(**arguments)
+        finally:
+            os.umask(previous_umask)
+    finally:
+        stop_event.set()
+        thread.join(timeout=5)
+        if instance.control is not None:
+            instance.control.close()
+
