@@ -473,10 +473,7 @@ def _manifest_records(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]
         parsed[path] = record
     non_wheels = {path for path in parsed if not path.startswith("payload/wheelhouse/")}
     wheels = {path for path in parsed if path.startswith("payload/wheelhouse/")}
-    if (
-        non_wheels not in VALID_NON_WHEEL_PATH_SETS
-        or not wheels
-    ):
+    if non_wheels not in VALID_NON_WHEEL_PATH_SETS or not wheels:
         raise InstallRefused("manifest does not contain the fixed bootstrap asset set")
     if any(
         PurePosixPath(path).parent != PurePosixPath("payload/wheelhouse")
