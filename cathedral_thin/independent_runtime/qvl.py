@@ -47,6 +47,63 @@ MAX_OUTPUT = 1_048_576
 MAX_BINARY_BYTES = 64 * 1024 * 1024
 TIMEOUT_SECONDS = 30
 COLLATERAL_UNAVAILABLE_EXIT = 3
+QVL_EXEC_DIR_ENV = "CATHEDRAL_QVL_EXEC_DIR"
+
+
+def _dir_allows_exec(path: Path) -> bool:
+    """True when ``path`` exists, is writable, and is not on a noexec mount."""
+    if not path.is_dir() or not os.access(path, os.W_OK | os.X_OK):
+        return False
+    statvfs = getattr(os, "statvfs", None)
+    noexec_flag = getattr(os, "ST_NOEXEC", 0)
+    if statvfs is not None and noexec_flag:
+        try:
+            if statvfs(path).f_flag & noexec_flag:
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _select_exec_staging_parent(source_path: Path) -> str:
+    """Choose a writable, executable directory for staging the verified QVL binary."""
+    override = os.environ.get(QVL_EXEC_DIR_ENV, "").strip()
+    if override:
+        target = Path(override)
+        try:
+            target.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as exc:
+            raise QuoteVerifyError(
+                f"{QVL_EXEC_DIR_ENV}={override} cannot be created: {exc}"
+            ) from exc
+        if not _dir_allows_exec(target):
+            raise QuoteVerifyError(
+                f"{QVL_EXEC_DIR_ENV}={override} is not writable or is mounted noexec"
+            )
+        return str(target)
+
+    candidates: list[tuple[Path, bool]] = [
+        (Path(tempfile.gettempdir()), False),
+    ]
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg:
+        candidates.append((Path(xdg), False))
+    candidates.append((Path.home() / ".cache" / "cathedral-qvl-exec", True))
+    candidates.append((source_path.parent, False))
+
+    for candidate, create_if_missing in candidates:
+        if create_if_missing and not candidate.exists():
+            try:
+                candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
+            except OSError:
+                continue
+        if _dir_allows_exec(candidate):
+            return str(candidate)
+
+    raise QuoteVerifyError(
+        f"no writable executable staging directory found (e.g. /tmp is mounted noexec); "
+        f"set {QVL_EXEC_DIR_ENV} to an executable directory"
+    )
 
 
 def digest_file(path: Path) -> str:
@@ -85,6 +142,7 @@ class SubprocessQuoteVerifier:
             raise QuoteVerifyError(
                 f"QVL binary {resolved} could not be opened"
             ) from exc
+        private_dir: tempfile.TemporaryDirectory[str] | None = None
         try:
             source_stat = os.fstat(source_fd)
             if not stat.S_ISREG(source_stat.st_mode):
@@ -104,7 +162,10 @@ class SubprocessQuoteVerifier:
                     f"QVL binary {resolved} is empty or exceeds {MAX_BINARY_BYTES} bytes"
                 )
 
-            private_dir = tempfile.TemporaryDirectory(prefix="cathedral-qvl-exec-")
+            staging_parent = _select_exec_staging_parent(resolved)
+            private_dir = tempfile.TemporaryDirectory(
+                prefix="cathedral-qvl-exec-", dir=staging_parent
+            )
             private_path = Path(private_dir.name) / "verified-qvl"
             destination_fd = os.open(
                 private_path,
@@ -130,7 +191,6 @@ class SubprocessQuoteVerifier:
                         if written <= 0:
                             raise OSError("short QVL copy")
                         view = view[written:]
-                os.fsync(destination_fd)
                 os.fchmod(destination_fd, 0o500)
             finally:
                 os.close(destination_fd)
@@ -139,6 +199,8 @@ class SubprocessQuoteVerifier:
             ) != _stat_identity(source_stat):
                 raise QuoteVerifyError(f"QVL binary {resolved} changed while loading")
         except Exception:
+            if private_dir is not None:
+                private_dir.cleanup()
             os.close(source_fd)
             raise
 
@@ -181,7 +243,6 @@ class SubprocessQuoteVerifier:
                 prefix="cathedral-qvl-", suffix=".quote"
             )
             os.write(handle, quote)
-            os.fsync(handle)
             os.close(handle)
             handle = None
             timeout = float(TIMEOUT_SECONDS)
