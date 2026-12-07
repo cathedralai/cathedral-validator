@@ -667,13 +667,21 @@ def build_ingress_app(
         content_length = request.headers.get("content-length")
         if content_length:
             try:
-                if int(content_length) > app.state.max_body_bytes:
-                    reject("submit_bitset_body_too_large", 413)
+                declared = int(content_length)
             except ValueError:
                 reject("invalid_content_length", 400)
-        raw_body = await request.body()
-        if len(raw_body) > app.state.max_body_bytes:
-            reject("submit_bitset_body_too_large", 413)
+            if declared < 0:
+                reject("invalid_content_length", 400)
+            if declared > app.state.max_body_bytes:
+                reject("submit_bitset_body_too_large", 413)
+        buf = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            if len(buf) + len(chunk) > app.state.max_body_bytes:
+                reject("submit_bitset_body_too_large", 413)
+            buf.extend(chunk)
+        raw_body = bytes(buf)
         try:
             body = json.loads(raw_body.decode("utf-8"))
         except Exception:

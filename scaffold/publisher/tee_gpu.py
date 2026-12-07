@@ -2074,9 +2074,36 @@ def _capacity_id(owner_hotkey: str, node_id: str) -> str:
     return "tee-" + hashlib.sha256(f"{owner_hotkey}:{node_id}".encode()).hexdigest()[:16]
 
 
+_TEE_GPU_MAX_BODY_BYTES = 256 * 1024
+
+
+async def _read_bounded_json_bytes(request: Request, max_bytes: int | None = None) -> bytes:
+    cap = _TEE_GPU_MAX_BODY_BYTES if max_bytes is None else max_bytes
+    cl = request.headers.get("content-length", "").strip()
+    if cl:
+        try:
+            declared = int(cl)
+        except ValueError:
+            declared = None
+        if declared is not None:
+            if declared < 0:
+                raise HTTPException(400, "invalid_content_length")
+            if declared > cap:
+                raise HTTPException(413, "request_body_too_large")
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > cap:
+            raise HTTPException(413, "request_body_too_large")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 async def _json_body(request: Request) -> dict[str, Any]:
+    raw = await _read_bounded_json_bytes(request)
     try:
-        body = await request.json()
+        body = json.loads(raw.decode("utf-8"))
     except Exception:
         raise HTTPException(400, "expected_json_body")
     if not isinstance(body, dict):
@@ -2085,8 +2112,11 @@ async def _json_body(request: Request) -> dict[str, Any]:
 
 
 async def _optional_json_body(request: Request) -> dict[str, Any]:
+    raw = await _read_bounded_json_bytes(request)
+    if not raw.strip():
+        return {}
     try:
-        body = await request.json()
+        body = json.loads(raw.decode("utf-8"))
     except Exception:
         return {}
     if body is None:

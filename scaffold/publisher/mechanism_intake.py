@@ -237,13 +237,21 @@ async def post_scores(
     content_length = request.headers.get("content-length")
     if content_length:
         try:
-            if int(content_length) > max_body:
-                raise HTTPException(status_code=413, detail="score_post_body_too_large")
+            declared = int(content_length)
         except ValueError:
             raise HTTPException(status_code=400, detail="invalid_content_length")
-    raw_body = await request.body()
-    if len(raw_body) > max_body:
-        raise HTTPException(status_code=413, detail="score_post_body_too_large")
+        if declared < 0:
+            raise HTTPException(status_code=400, detail="invalid_content_length")
+        if declared > max_body:
+            raise HTTPException(status_code=413, detail="score_post_body_too_large")
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > max_body:
+            raise HTTPException(status_code=413, detail="score_post_body_too_large")
+        buf.extend(chunk)
+    raw_body = bytes(buf)
 
     try:
         payload = json.loads(raw_body.decode("utf-8"))
