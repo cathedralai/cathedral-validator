@@ -65,45 +65,30 @@ def _dir_allows_exec(path: Path) -> bool:
     return True
 
 
-def _select_exec_staging_parent(source_path: Path) -> str:
-    """Choose a writable, executable directory for staging the verified QVL binary."""
+def _select_exec_staging_parent() -> str | None:
+    """Directory that holds the private copy of the verified QVL binary.
+
+    Unset ``CATHEDRAL_QVL_EXEC_DIR`` keeps today's behaviour exactly: the copy
+    goes under the default temp directory. Operators whose temp directory is
+    mounted noexec set it to a writable, executable directory. A set value
+    that cannot hold an executable is refused when the verifier loads, instead
+    of failing on every quote later.
+    """
     override = os.environ.get(QVL_EXEC_DIR_ENV, "").strip()
-    if override:
-        target = Path(override)
-        try:
-            target.mkdir(mode=0o700, parents=True, exist_ok=True)
-        except OSError as exc:
-            raise QuoteVerifyError(
-                f"{QVL_EXEC_DIR_ENV}={override} cannot be created: {exc}"
-            ) from exc
-        if not _dir_allows_exec(target):
-            raise QuoteVerifyError(
-                f"{QVL_EXEC_DIR_ENV}={override} is not writable or is mounted noexec"
-            )
-        return str(target)
-
-    candidates: list[tuple[Path, bool]] = [
-        (Path(tempfile.gettempdir()), False),
-    ]
-    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-    if xdg:
-        candidates.append((Path(xdg), False))
-    candidates.append((Path.home() / ".cache" / "cathedral-qvl-exec", True))
-    candidates.append((source_path.parent, False))
-
-    for candidate, create_if_missing in candidates:
-        if create_if_missing and not candidate.exists():
-            try:
-                candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
-            except OSError:
-                continue
-        if _dir_allows_exec(candidate):
-            return str(candidate)
-
-    raise QuoteVerifyError(
-        f"no writable executable staging directory found (e.g. /tmp is mounted noexec); "
-        f"set {QVL_EXEC_DIR_ENV} to an executable directory"
-    )
+    if not override:
+        return None
+    target = Path(override)
+    try:
+        target.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as exc:
+        raise QuoteVerifyError(
+            f"{QVL_EXEC_DIR_ENV}={override} cannot be created: {exc}"
+        ) from exc
+    if not _dir_allows_exec(target):
+        raise QuoteVerifyError(
+            f"{QVL_EXEC_DIR_ENV}={override} is not writable or is mounted noexec"
+        )
+    return str(target)
 
 
 def digest_file(path: Path) -> str:
@@ -162,7 +147,7 @@ class SubprocessQuoteVerifier:
                     f"QVL binary {resolved} is empty or exceeds {MAX_BINARY_BYTES} bytes"
                 )
 
-            staging_parent = _select_exec_staging_parent(resolved)
+            staging_parent = _select_exec_staging_parent()
             private_dir = tempfile.TemporaryDirectory(
                 prefix="cathedral-qvl-exec-", dir=staging_parent
             )
@@ -200,7 +185,10 @@ class SubprocessQuoteVerifier:
                 raise QuoteVerifyError(f"QVL binary {resolved} changed while loading")
         except Exception:
             if private_dir is not None:
-                private_dir.cleanup()
+                try:
+                    private_dir.cleanup()
+                except OSError:
+                    pass
             os.close(source_fd)
             raise
 
