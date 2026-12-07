@@ -112,6 +112,10 @@ def test_public_https_connection_pins_validated_public_ip_with_sni(
             pass
 
     class _FakeCtx:
+        # http.client.HTTPSConnection reads these on Python 3.11 (CI) before connecting.
+        verify_mode = None
+        check_hostname = True
+
         def wrap_socket(self, sock: Any, *, server_hostname: str) -> Any:
             calls["wrapped_sock"] = sock
             calls["server_hostname"] = server_hostname
@@ -270,6 +274,10 @@ def test_real_targets_dial_their_public_answer_with_sni(
     dialed: list[tuple[str, int]] = []
 
     class _Ctx:
+        # http.client.HTTPSConnection reads these on Python 3.11 (CI) before connecting.
+        verify_mode = None
+        check_hostname = True
+
         def wrap_socket(self, sock: Any, *, server_hostname: str) -> str:
             return f"tls:{server_hostname}"
 
