@@ -597,7 +597,11 @@ export async function handleRequest(request, env = {}, ctx = { waitUntil() {} })
       { status: 504, headers: { "Cache-Control": "no-store", ...SECURITY_HEADERS } },
     );
   }
-  const allowWildcardCors = route.role !== "submit" && !isAuthenticatedRequest(request);
+  // EDGE_STRICT_CORS (default off): leave out the edge's wildcard CORS on
+  // submit and signed/authorized responses. Off keeps today's header, so a
+  // browser page that reads these routes keeps working until it is checked.
+  const allowWildcardCors = !envBool(env, "EDGE_STRICT_CORS") ||
+    (route.role !== "submit" && !isAuthenticatedRequest(request));
   return responseWithEdgeHeaders(resp, {
     "X-Cathedral-Edge-Cache": "BYPASS",
     "Cache-Control": resp.headers.get("Cache-Control") || "no-store",

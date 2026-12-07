@@ -199,6 +199,20 @@ The token must be able to read the `cathedral.computer` zone and edit zone
 rulesets/WAF/rate-limit rules. `Account API Tokens Write` alone is not enough;
 that permission can create tokens but cannot inspect or fix the zone policy.
 
+Nothing in CI runs this script; a rule changes only when an operator runs it
+with `--apply`. The default rule keeps miner submits in the skip list. The
+opt-in `--waf-on-writes` flag limits the skip to GET/HEAD/OPTIONS on read
+paths, so submits go through the zone's WAF and rate limits. Before applying it,
+check the zone's rate-limit thresholds against real submit volume, run
+`node cloudflare-api-bypass.mjs --waf-on-writes` (dry run) first, and keep the
+default command ready to roll back.
+
+Worker response headers: every response carries `X-Content-Type-Options:
+nosniff` and `Strict-Transport-Security`. Origin-unavailable 504 bodies carry
+only the `error` code. Setting the Worker var `EDGE_STRICT_CORS=1` stops the
+edge adding `Access-Control-Allow-Origin: *` to submit responses and to
+requests with `Authorization` or `X-Cathedral-Signature`; it is off by default.
+
 The bypass is intentionally limited to known Cathedral API hot paths. It skips
 Cloudflare WAF/rate-limit products for those paths, so origin-side auth,
 signature checks, nonce/replay protection, submit backpressure, and explicit

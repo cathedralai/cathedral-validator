@@ -421,7 +421,7 @@ assert.match(await cacheBust.text(), /unsupported_cache_query_param/);
   }
 }
 
-// VC-015: security headers, no wildcard CORS on submit/authenticated routes, sanitized 504s
+// Security headers, opt-in strict CORS on submit/authenticated routes, 504 bodies without origin detail
 {
   const originalFetch = globalThis.fetch;
   try {
@@ -439,26 +439,62 @@ assert.match(await cacheBust.text(), /unsupported_cache_query_param/);
     assert.match(publicHealth.headers.get("Strict-Transport-Security"), /max-age=31536000/);
     assert.equal(publicHealth.headers.get("Access-Control-Allow-Origin"), "*");
 
-    // Authenticated / submit responses must NOT get wildcard CORS stamped on them
-    const submitResp = await handleRequest(
-      new Request("https://api.cathedral.computer/v1/agents/submit", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          "X-Cathedral-Signature": "sig-123",
-        },
-        body: "card_id=synthetic_boolean_v1",
-      }),
+    // A miner submit as the real client sends it (signed headers, POST).
+    const minerSubmit = () => new Request("https://api.cathedral.computer/v1/agents/submit", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Cathedral-Hotkey": "5Fminer",
+        "X-Cathedral-Signature": "sig-123",
+        "X-Cathedral-Submitted-At": "2026-12-07T00:00:00Z",
+      },
+      body: JSON.stringify({ card_id: "synthetic_boolean_v1" }),
+    });
+
+    // Default (EDGE_STRICT_CORS unset): today's wildcard CORS stays.
+    const submitDefault = await handleRequest(
+      minerSubmit(),
       { SUBMIT_ORIGIN: "https://submit-origin.example" },
+    );
+    assert.equal(submitDefault.status, 200);
+    assert.equal(submitDefault.headers.get("X-Content-Type-Options"), "nosniff");
+    assert.equal(submitDefault.headers.get("Access-Control-Allow-Origin"), "*");
+
+    // Opt in: no edge wildcard on submit or signed responses.
+    const submitResp = await handleRequest(
+      minerSubmit(),
+      { SUBMIT_ORIGIN: "https://submit-origin.example", EDGE_STRICT_CORS: "1" },
     );
     assert.equal(submitResp.status, 200);
     assert.equal(submitResp.headers.get("X-Content-Type-Options"), "nosniff");
     assert.match(submitResp.headers.get("Strict-Transport-Security"), /max-age=31536000/);
     assert.equal(submitResp.headers.get("Access-Control-Allow-Origin"), null);
 
+    // Opt in: an origin's own CORS header still passes through.
+    globalThis.fetch = async () => new Response("{}", {
+      status: 200,
+      headers: { "Access-Control-Allow-Origin": "https://cathedral.computer" },
+    });
+    const originCors = await handleRequest(
+      minerSubmit(),
+      { SUBMIT_ORIGIN: "https://submit-origin.example", EDGE_STRICT_CORS: "1" },
+    );
+    assert.equal(originCors.headers.get("Access-Control-Allow-Origin"), "https://cathedral.computer");
+
+    // Opt in: a public unsigned read keeps the wildcard.
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+    });
+    const strictHealth = await handleRequest(
+      new Request("https://api.cathedral.computer/health/ready"),
+      { READ_ORIGIN: "https://read-origin.example", EDGE_STRICT_CORS: "1" },
+    );
+    assert.equal(strictHealth.headers.get("Access-Control-Allow-Origin"), "*");
+
     // 504 origin errors must NOT leak raw internal error messages
     globalThis.fetch = async () => {
-      throw new Error("internal railway host secret-internal.railway.internal refused");
+      throw new Error("connect refused by origin-host.internal");
     };
     const errResp = await handleRequest(
       new Request("https://api.cathedral.computer/v1/agents/submit", {
