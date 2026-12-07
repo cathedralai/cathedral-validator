@@ -30,6 +30,9 @@ EXAMPLES = Path("/usr/local/share/cathedral-validator-updater/examples")
 # needs no --snp-policy. It is trusted exactly as far as the signed setup and
 # validator code that read it.
 SHIPPED_SNP_POLICY_NAME = "sn94-snp-policy.json"
+SHIPPED_TDX_POLICY_NAME = "sn94-tdx-measurement-policy.json"
+TDX_POLICY_DEST = ETC / "tdx-measurement-policy.json"
+TDX_ENV_DEST = ETC / "direct-tdx-measurement.env"
 UPDATER = Path(
     "/usr/local/lib/cathedral-validator-updater/bin/cathedral-validator-update"
 )
@@ -771,19 +774,51 @@ def configure(
         f"CATHEDRAL_VALIDATOR_STABLE_METADATA_URL={stable_url}\n"
         f"CATHEDRAL_VALIDATOR_STABLE_MINIMUM_SEQUENCE={stable_sequence}\n"
     ).encode("ascii")
-    destinations = (
+    tdx_policy_body: bytes | None = None
+    shipped_tdx_source = EXAMPLES / SHIPPED_TDX_POLICY_NAME
+    if os.path.lexists(shipped_tdx_source):
+        tdx_policy_body = _read_regular(
+            shipped_tdx_source,
+            maximum=MAX_POLICY_BYTES,
+            owners={BOOTSTRAP_OWNER},
+            label="shipped SN94 TDX measurement policy",
+        )
+        try:
+            tdx_doc = json.loads(tdx_policy_body.decode("ascii"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SetupRefused("shipped SN94 TDX measurement policy is not valid JSON") from exc
+        if (
+            not isinstance(tdx_doc, dict)
+            or set(tdx_doc) != {"schema", "mode", "allowed_measurements"}
+            or tdx_doc.get("schema") != "cathedral_tdx_measurement_policy_v1"
+            or tdx_doc.get("mode") not in ("shadow", "enforce")
+            or not isinstance(tdx_doc.get("allowed_measurements"), list)
+        ):
+            raise SetupRefused("shipped SN94 TDX measurement policy is invalid")
+
+    destinations = [
         (ETC / "validator-hotkey", hotkey, 0o600, ROOT_GID),
         (ETC / "snp-policy.json", policy, 0o440, service_gid),
         (ETC / "identity.env", identity, 0o600, ROOT_GID),
         (ETC / "direct.env", direct_example, 0o600, ROOT_GID),
         (ETC / "update.env", update, 0o600, ROOT_GID),
-    )
+    ]
     # Validate every existing destination before the first persistent mutation.
     for path, body, mode, gid in destinations:
         _existing_matches(path, body, mode=mode, gid=gid)
     _ensure_root_directory(ETC)
     for path, body, mode, gid in destinations:
         _install_once(path, body, mode=mode, gid=gid)
+    # Install the bundled TDX shadow policy only when no operator TDX policy
+    # exists yet, so reviewed operator lists are never overwritten on rerun.
+    if tdx_policy_body is not None:
+        if not os.path.lexists(TDX_POLICY_DEST):
+            _install_once(TDX_POLICY_DEST, tdx_policy_body, mode=0o440, gid=service_gid)
+        if not os.path.lexists(TDX_ENV_DEST):
+            tdx_env = (
+                f"CATHEDRAL_TDX_MEASUREMENT_POLICY={TDX_POLICY_DEST}\n"
+            ).encode("ascii")
+            _install_once(TDX_ENV_DEST, tdx_env, mode=0o600, gid=ROOT_GID)
 
     if requires_first_install:
         updater_command = [

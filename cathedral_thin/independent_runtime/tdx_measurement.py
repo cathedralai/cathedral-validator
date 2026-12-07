@@ -67,6 +67,8 @@ from .owner_policy_file import read_owner_policy_file
 
 POLICY_SCHEMA = "cathedral_tdx_measurement_policy_v1"
 TDX_MEASUREMENT_POLICY_ENV = "CATHEDRAL_TDX_MEASUREMENT_POLICY"
+TDX_MEASUREMENT_MODE_OVERRIDE_ENV = "CATHEDRAL_TDX_MEASUREMENT_MODE_OVERRIDE"
+TDX_MEASUREMENT_MODE_OVERRIDES = ("shadow",)
 MAX_POLICY_BYTES = 128 * 1024
 MODES = ("shadow", "enforce")
 # A v1 launch measurement or a v2 image identity.

@@ -576,6 +576,55 @@ def test_the_shipped_sn94_policy_is_a_valid_production_policy() -> None:
     assert b"REPLACE_WITH" not in body
 
 
+def test_setup_installs_shipped_tdx_shadow_policy_without_clobbering_existing(
+    monkeypatch, tmp_path: Path
+) -> None:
+    # 1. Fresh install installs the shipped TDX shadow policy and env file
+    first_dir = tmp_path / "fresh"
+    first_dir.mkdir()
+    hotkey, _policy_path = _setup_paths(monkeypatch, first_dir)
+    monkeypatch.setattr(setup, "TDX_POLICY_DEST", setup.ETC / "tdx-measurement-policy.json")
+    monkeypatch.setattr(setup, "TDX_ENV_DEST", setup.ETC / "direct-tdx-measurement.env")
+    _write(setup.EXAMPLES / setup.SHIPPED_SNP_POLICY_NAME, _policy(), 0o644)
+    shipped_tdx = (
+        ROOT / "deploy" / "validator-update" / setup.SHIPPED_TDX_POLICY_NAME
+    ).read_bytes()
+    _write(setup.EXAMPLES / setup.SHIPPED_TDX_POLICY_NAME, shipped_tdx, 0o644)
+
+    setup.configure(
+        hotkey_file=hotkey,
+        expected_hotkey=HOTKEY,
+        runner=_setup_runner([]),
+    )
+    assert setup.TDX_POLICY_DEST.read_bytes() == shipped_tdx
+    assert (
+        f"CATHEDRAL_TDX_MEASUREMENT_POLICY={setup.TDX_POLICY_DEST}\n".encode("ascii")
+        == setup.TDX_ENV_DEST.read_bytes()
+    )
+
+    # 2. Pre-existing operator TDX policy is preserved untouched
+    second_dir = tmp_path / "existing"
+    second_dir.mkdir()
+    hotkey2, _policy_path2 = _setup_paths(monkeypatch, second_dir)
+    monkeypatch.setattr(setup, "TDX_POLICY_DEST", setup.ETC / "tdx-measurement-policy.json")
+    monkeypatch.setattr(setup, "TDX_ENV_DEST", setup.ETC / "direct-tdx-measurement.env")
+    _write(setup.EXAMPLES / setup.SHIPPED_SNP_POLICY_NAME, _policy(), 0o644)
+    _write(setup.EXAMPLES / setup.SHIPPED_TDX_POLICY_NAME, shipped_tdx, 0o644)
+    custom = (
+        b'{"schema":"cathedral_tdx_measurement_policy_v1",'
+        b'"mode":"enforce","allowed_measurements":["tdx-image-sha256:'
+        + b"a" * 64
+        + b'"]}\n'
+    )
+    _write(setup.TDX_POLICY_DEST, custom, 0o440)
+    setup.configure(
+        hotkey_file=hotkey2,
+        expected_hotkey=HOTKEY,
+        runner=_setup_runner([]),
+    )
+    assert setup.TDX_POLICY_DEST.read_bytes() == custom
+
+
 def _policy_with(**extra: object) -> bytes:
     document = json.loads(_policy())
     document.update(extra)

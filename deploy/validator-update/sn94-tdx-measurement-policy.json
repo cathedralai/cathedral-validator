@@ -1,0 +1,5 @@
+{
+  "schema": "cathedral_tdx_measurement_policy_v1",
+  "mode": "shadow",
+  "allowed_measurements": []
+}
