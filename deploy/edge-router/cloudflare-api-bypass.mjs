@@ -5,22 +5,37 @@ const DEFAULT_ZONE = "cathedral.computer";
 const DEFAULT_HOST = "api.cathedral.computer";
 const RULE_DESCRIPTION = "Cathedral API edge hot-path bypass";
 
-export function apiHotPathExpression(host = DEFAULT_HOST) {
-  return `(http.host eq "${host}" and (` +
-    `starts_with(http.request.uri.path, "/health") or ` +
-    `http.request.uri.path eq "/.well-known/cathedral-jwks.json" or ` +
-    `starts_with(http.request.uri.path, "/v1/synthetic-boolean/") or ` +
-    `starts_with(http.request.uri.path, "/v1/agents/submit") or ` +
-    `starts_with(http.request.uri.path, "/v1/leaderboard/") or ` +
-    `starts_with(http.request.uri.path, "/v1/validator/weights/next") or ` +
-    `starts_with(http.request.uri.path, "/api/cathedral/v1/synthetic-boolean/") or ` +
-    `starts_with(http.request.uri.path, "/api/cathedral/v1/agents/submit") or ` +
-    `starts_with(http.request.uri.path, "/api/cathedral/v1/leaderboard/") or ` +
-    `starts_with(http.request.uri.path, "/api/cathedral/v1/validator/weights/next")` +
-  `))`;
+// Default: the rule in production today. Miner submits stay in the skip list,
+// because Cloudflare rate limiting on api.cathedral.computer returned 429 to
+// miners before this bypass existed (see README).
+//
+// --waf-on-writes (opt in): the skip covers GET/HEAD/OPTIONS on read paths
+// only, so submits and any other write go through the zone's WAF and rate
+// limits. Check the zone's rate-limit thresholds against real submit volume
+// before applying it.
+export function apiHotPathExpression(host = DEFAULT_HOST, options = {}) {
+  const wafOnWrites = Boolean(options.wafOnWrites);
+  const methods = wafOnWrites ? `http.request.method in {"GET" "HEAD" "OPTIONS"} and ` : "";
+  const submitPaths = wafOnWrites ? [] : [
+    `starts_with(http.request.uri.path, "/v1/agents/submit")`,
+    `starts_with(http.request.uri.path, "/api/cathedral/v1/agents/submit")`,
+  ];
+  const paths = [
+    `starts_with(http.request.uri.path, "/health")`,
+    `http.request.uri.path eq "/.well-known/cathedral-jwks.json"`,
+    `starts_with(http.request.uri.path, "/v1/synthetic-boolean/")`,
+    ...submitPaths.slice(0, 1),
+    `starts_with(http.request.uri.path, "/v1/leaderboard/")`,
+    `starts_with(http.request.uri.path, "/v1/validator/weights/next")`,
+    `starts_with(http.request.uri.path, "/api/cathedral/v1/synthetic-boolean/")`,
+    ...submitPaths.slice(1),
+    `starts_with(http.request.uri.path, "/api/cathedral/v1/leaderboard/")`,
+    `starts_with(http.request.uri.path, "/api/cathedral/v1/validator/weights/next")`,
+  ];
+  return `(http.host eq "${host}" and ${methods}(` + paths.join(" or ") + `))`;
 }
 
-export function bypassRule(host = DEFAULT_HOST) {
+export function bypassRule(host = DEFAULT_HOST, options = {}) {
   return {
     description: RULE_DESCRIPTION,
     action: "skip",
@@ -36,7 +51,7 @@ export function bypassRule(host = DEFAULT_HOST) {
         "securityLevel",
       ],
     },
-    expression: apiHotPathExpression(host),
+    expression: apiHotPathExpression(host, options),
     enabled: true,
   };
 }
@@ -92,10 +107,11 @@ function existingBypassRule(ruleset) {
   return (ruleset?.rules || []).find((rule) => rule.description === RULE_DESCRIPTION);
 }
 
-function printPlan({ zoneName, host, apply, ruleset, existing }) {
-  const rule = bypassRule(host);
+function printPlan({ zoneName, host, apply, ruleset, existing, options }) {
+  const rule = bypassRule(host, options);
   console.log(`cloudflare-api-bypass zone=${zoneName} host=${host} mode=${apply ? "apply" : "dry-run"}`);
-  console.log(`expression=${apiHotPathExpression(host)}`);
+  console.log(`waf_on_writes=${options.wafOnWrites ? "yes" : "no"}`);
+  console.log(`expression=${rule.expression}`);
   console.log(`skip_phases=${rule.action_parameters.phases.join(",")}`);
   console.log(`skip_products=${rule.action_parameters.products.join(",")}`);
   if (!ruleset) console.log("custom_entrypoint=missing");
@@ -122,14 +138,14 @@ function rulePayload(rule, ruleset, existingId = "") {
   return rule;
 }
 
-async function ensureBypass({ token, zoneName, host, apply }) {
+async function ensureBypass({ token, zoneName, host, apply, options = {} }) {
   const zoneId = await getZoneId(token, zoneName);
   const ruleset = await getCustomEntrypoint(token, zoneId);
   const existing = existingBypassRule(ruleset);
-  const rule = bypassRule(host);
+  const rule = bypassRule(host, options);
   const needsUpdate = existing && !sameRule(existing, rule);
   const needsMove = existing && firstRuleId(ruleset) && firstRuleId(ruleset) !== existing.id;
-  printPlan({ zoneName, host, apply, ruleset, existing });
+  printPlan({ zoneName, host, apply, ruleset, existing, options });
 
   if (existing) {
     console.log(`rule_drift=${needsUpdate ? "yes" : "no"}`);
@@ -191,7 +207,8 @@ async function main() {
     return;
   }
 
-  await ensureBypass({ token, zoneName, host, apply });
+  const options = { wafOnWrites: args.has("--waf-on-writes") };
+  await ensureBypass({ token, zoneName, host, apply, options });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

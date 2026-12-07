@@ -190,12 +190,32 @@ export function originRequest(request, originBase, options = {}) {
   return new Request(origin.toString(), init);
 }
 
+const SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+};
+
+function isAuthenticatedRequest(request) {
+  return Boolean(
+    request.headers.get("authorization") ||
+    request.headers.get("x-cathedral-signature"),
+  );
+}
+
 function responseWithEdgeHeaders(response, headers, options = {}) {
   const out = new Response(response.body, response);
   for (const [key, value] of Object.entries(headers)) {
     out.headers.set(key, value);
   }
-  if (options.forceCors || !out.headers.has("Access-Control-Allow-Origin")) {
+  for (const [key, value] of Object.entries(SECURITY_HEADERS)) {
+    if (!out.headers.has(key)) {
+      out.headers.set(key, value);
+    }
+  }
+  if (
+    options.allowWildcardCors !== false &&
+    (options.forceCors || !out.headers.has("Access-Control-Allow-Origin"))
+  ) {
     out.headers.set("Access-Control-Allow-Origin", "*");
   }
   return out;
@@ -420,7 +440,7 @@ async function fetchReadThroughCache(
         path,
         unsupported_params: unsupportedParams,
       },
-      { status: 400, headers: { "Cache-Control": "no-store" } },
+      { status: 400, headers: { "Cache-Control": "no-store", ...SECURITY_HEADERS } },
     );
   }
 
@@ -452,16 +472,16 @@ async function fetchReadThroughCache(
   let originResp;
   try {
     originResp = await fetchWithTimeout(originReq, timeoutMs, { resolveOverride });
-  } catch (error) {
+  } catch {
     if (cachedCanServe) {
       return responseWithEdgeHeaders(cached, {
         "X-Cathedral-Edge-Cache": "STALE",
-        "Warning": `110 - "origin fetch failed: ${String(error && error.message || error)}"`,
+        "Warning": '110 - "origin fetch failed"',
       });
     }
     return Response.json(
-      { error: "read_origin_unavailable", detail: String(error && error.message || error) },
-      { status: 504, headers: { "Cache-Control": "no-store" } },
+      { error: "read_origin_unavailable" },
+      { status: 504, headers: { "Cache-Control": "no-store", ...SECURITY_HEADERS } },
     );
   }
 
@@ -516,7 +536,7 @@ export async function handleRequest(request, env = {}, ctx = { waitUntil() {} })
   if (route.role === "none") {
     return Response.json(
       { error: "route_not_served_by_cathedral_edge", path: route.path },
-      { status: 404, headers: { "Cache-Control": "no-store" } },
+      { status: 404, headers: { "Cache-Control": "no-store", ...SECURITY_HEADERS } },
     );
   }
 
@@ -571,16 +591,21 @@ export async function handleRequest(request, env = {}, ctx = { waitUntil() {} })
       originTimeoutForRoute(env, route.role, route.path),
       { resolveOverride },
     );
-  } catch (error) {
+  } catch {
     return Response.json(
-      { error: `${route.role}_origin_unavailable`, detail: String(error && error.message || error) },
-      { status: 504, headers: { "Cache-Control": "no-store" } },
+      { error: `${route.role}_origin_unavailable` },
+      { status: 504, headers: { "Cache-Control": "no-store", ...SECURITY_HEADERS } },
     );
   }
+  // EDGE_STRICT_CORS (default off): leave out the edge's wildcard CORS on
+  // submit and signed/authorized responses. Off keeps today's header, so a
+  // browser page that reads these routes keeps working until it is checked.
+  const allowWildcardCors = !envBool(env, "EDGE_STRICT_CORS") ||
+    (route.role !== "submit" && !isAuthenticatedRequest(request));
   return responseWithEdgeHeaders(resp, {
     "X-Cathedral-Edge-Cache": "BYPASS",
     "Cache-Control": resp.headers.get("Cache-Control") || "no-store",
-  });
+  }, { allowWildcardCors });
 }
 
 export default {
