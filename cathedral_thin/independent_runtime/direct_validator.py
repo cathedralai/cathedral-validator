@@ -2010,14 +2010,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     capacity_shadow = _capacity_shadow_from_environment()
     tdx_policy = _tdx_measurement_policy_from_environment()
     infra_halt_mode, infra_halt_source = resolve_infra_halt_mode()
-    _print_event(
-        {
-            "infra_halt_policy": {
-                "mode": infra_halt_mode,
-                "source": infra_halt_source,
+    # Printed only when a setting is present, so a validator with neither
+    # setting keeps exactly today's startup output.
+    if infra_halt_source != "default":
+        _print_event(
+            {
+                "infra_halt_policy": {
+                    "mode": infra_halt_mode,
+                    "source": infra_halt_source,
+                }
             }
-        }
-    )
+        )
     # On by default with the release feed (AB#830). The operator turns it
     # off with CATHEDRAL_ESCAPE_WEIGHT_FRACTION=0; a set value always wins. A
     # malformed setting refuses to start rather than silently paying nobody.

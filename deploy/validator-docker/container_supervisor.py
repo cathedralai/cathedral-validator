@@ -160,22 +160,14 @@ def write_identity_env(path: Path, expected_hotkey: str) -> None:
     write_text_file(path, f"CATHEDRAL_VALIDATOR_EXPECTED_HOTKEY={expected_hotkey}\n")
 
 
-def write_direct_env(
-    path: Path,
-    *,
-    interval_seconds: str,
-    infra_halt: str = "",
-    infra_halt_default: str = "",
-) -> None:
-    lines = [
-        f"CATHEDRAL_SNP_POLICY={SNP_DEST}",
-        f"CATHEDRAL_VALIDATOR_INTERVAL_SECONDS={interval_seconds}",
-    ]
-    if infra_halt.strip():
-        lines.append(f"CATHEDRAL_INFRA_HALT={infra_halt.strip()}")
-    if infra_halt_default.strip():
-        lines.append(f"CATHEDRAL_INFRA_HALT_DEFAULT={infra_halt_default.strip()}")
-    write_text_file(path, "\n".join(lines) + "\n")
+def write_direct_env(path: Path, *, interval_seconds: str) -> None:
+    write_text_file(
+        path,
+        (
+            f"CATHEDRAL_SNP_POLICY={SNP_DEST}\n"
+            f"CATHEDRAL_VALIDATOR_INTERVAL_SECONDS={interval_seconds}\n"
+        ),
+    )
 
 
 def write_update_env(path: Path, *, metadata_url: str, minimum_sequence: int) -> None:
@@ -348,12 +340,7 @@ class Supervisor:
             first_install=first_install,
         )
         write_identity_env(IDENTITY_FILE, self.expected_hotkey)
-        write_direct_env(
-            DIRECT_ENV,
-            interval_seconds=self.interval_seconds,
-            infra_halt=os.environ.get("CATHEDRAL_INFRA_HALT", ""),
-            infra_halt_default=os.environ.get("CATHEDRAL_INFRA_HALT_DEFAULT", ""),
-        )
+        write_direct_env(DIRECT_ENV, interval_seconds=self.interval_seconds)
         write_update_env(
             UPDATE_ENV,
             metadata_url=str(baked["stable_metadata_url"]),
