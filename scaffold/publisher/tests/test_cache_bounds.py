@@ -1,4 +1,4 @@
-"""Regression tests for VAL-SCF-005: bounded LRU caches and refresh concurrency cap."""
+"""Bounded LRU caches and a refresh concurrency cap in the publisher."""
 
 from __future__ import annotations
 
@@ -71,17 +71,17 @@ def test_soft_ttl_cache_bounds_concurrent_cold_async_refreshes() -> None:
         statuses.append(status)
 
     assert started.wait(2.0)
-    # Only 2 refreshes were spawned; the remaining 18 returned degraded immediately
-    assert statuses.count("warming") == 2
-    assert statuses.count("degraded") == 18
+    # Only 2 refreshes were spawned; the other 18 got the placeholder at once,
+    # still reported as warming (nothing has failed).
+    assert statuses == ["warming"] * 20
     assert active["peak"] <= 2
     assert len(cache._entries) == 2
 
     gate.set()
     deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline and cache._inflight_refreshes > 0:
+    while time.monotonic() < deadline and cache._inflight:
         time.sleep(0.02)
-    assert cache._inflight_refreshes == 0
+    assert cache._inflight == {}
 
     # Positive control: once slots free up, a new key warms and completes cleanly
     val, status = cache.get(
@@ -157,3 +157,76 @@ def test_v2_receipts_epoch_rejects_negative_and_accepts_valid(
     ok = client.get("/v2/receipts/epochs/0")
     assert ok.status_code == 200
     assert ok.json()["epoch"] == 0
+
+
+def _wait_for(predicate, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+def test_default_bounds_hold_a_full_subnet_of_hotkeys() -> None:
+    """256 UIDs (a full subnet) all fit and all end up cached as hits."""
+    cache = _SoftTtlCache("subnet-size", ttl_secs=60.0)
+    assert cache.max_entries >= 256
+    hotkeys = [f"5Hotkey{i:03d}" for i in range(256)]
+
+    def ask(hk: str):
+        return cache.get(
+            hk, lambda hk=hk: {"hk": hk}, cold_async=True, cold_value={"warming": True}
+        )
+
+    # Pollers keep asking; each pass warms what free slots allow.
+    def all_hit() -> bool:
+        return all(ask(hk)[1] == "hit" for hk in hotkeys)
+
+    assert _wait_for(all_hit, timeout=10.0)
+    assert len(cache._entries) == 256
+    assert all(cache.get(hk, lambda: None)[0] == {"hk": hk} for hk in hotkeys)
+
+
+def test_hung_builds_do_not_hold_refresh_slots_forever() -> None:
+    """Builds that never return stop counting after max_inflight_secs."""
+    never = threading.Event()
+    cache = _SoftTtlCache(
+        "hung-test", ttl_secs=0.01, max_concurrent_refreshes=2,
+    )
+    cache.max_inflight_secs = 0.2
+
+    for k in ("hung-1", "hung-2"):
+        _v, status = cache.get(
+            k, lambda: never.wait(30.0), cold_async=True, cold_value="cold"
+        )
+        assert status == "warming"
+    _v, status = cache.get(
+        "fresh", lambda: "built", cold_async=True, cold_value="cold"
+    )
+    assert status == "warming"  # slots busy: placeholder, no entry
+    assert "fresh" not in cache._entries
+
+    time.sleep(0.25)  # both hung builds pass max_inflight_secs
+    assert _wait_for(
+        lambda: cache.get("fresh", lambda: "built", cold_async=True,
+                          cold_value="cold")[0] == "built"
+    )
+    never.set()
+
+
+def test_stale_value_is_refreshed_once_a_slot_frees() -> None:
+    """With every slot busy a stale key serves its last value, then refreshes."""
+    gate = threading.Event()
+    cache = _SoftTtlCache("stale-test", ttl_secs=0.05, max_concurrent_refreshes=1)
+    value, status = cache.get("board", lambda: "v1")
+    assert (value, status) == ("v1", "cold")
+    time.sleep(0.06)
+
+    # Occupy the only slot with another key.
+    cache.get("other", lambda: gate.wait(5.0), cold_async=True, cold_value=None)
+    value, status = cache.get("board", lambda: "v2")
+    assert (value, status) == ("v1", "stale")  # not "degraded": nothing failed
+
+    gate.set()
+    assert _wait_for(lambda: cache.get("board", lambda: "v2")[0] == "v2")

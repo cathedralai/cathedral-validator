@@ -301,6 +301,13 @@ class _SoftTtlCache:
     ``last_attempt_at`` so the next refresh is gated behind ``retry_backoff_secs``;
     the status flips ``warming -> degraded`` so callers can report honest state
     instead of an eternal "warming".
+
+    Bounds: at most ``max_entries`` keys (least recently used evicted) and at
+    most ``max_concurrent_refreshes`` background builds at once. A build that
+    has run longer than ``max_inflight_secs`` no longer holds a slot, so hung
+    builds cannot block refreshes for good. When every slot is busy, a stale
+    key keeps its last value (``stale``) and a new key gets the cold
+    placeholder (``warming``); the next request tries again.
     """
 
     def __init__(
@@ -326,7 +333,9 @@ class _SoftTtlCache:
         self.max_inflight_secs = max(self.retry_backoff_secs * 3.0, 30.0)
         self._lock = threading.Lock()
         self._entries: OrderedDict[Any, dict[str, Any]] = OrderedDict()
-        self._inflight_refreshes: int = 0
+        # token -> monotonic start time of each running background build.
+        self._inflight: dict[int, float] = {}
+        self._next_token = 0
 
     def _put_entry_locked(self, key: Any, entry: dict[str, Any]) -> None:
         """Insert or update ``key`` and evict LRU entries beyond ``max_entries``.
@@ -335,6 +344,31 @@ class _SoftTtlCache:
         self._entries.move_to_end(key)
         while len(self._entries) > self.max_entries:
             self._entries.popitem(last=False)
+
+    def _refresh_slot_free_locked(self, now: float) -> bool:
+        """Whether a background build may start. Caller must hold ``self._lock``.
+
+        Builds running past ``max_inflight_secs`` are treated as hung and do not
+        count, matching the per-entry hung-build rule below."""
+        active = sum(
+            1 for started in self._inflight.values()
+            if (now - started) < self.max_inflight_secs
+        )
+        return active < self.max_concurrent_refreshes
+
+    def _start_refresh_locked(self, key: Any, builder, now: float, name: str) -> None:
+        """Take a slot and start one background build. Caller holds the lock."""
+        token = self._next_token
+        self._next_token += 1
+        self._inflight[token] = now
+        try:
+            threading.Thread(
+                target=self._refresh, args=(key, builder, token),
+                name=name, daemon=True,
+            ).start()
+        except BaseException:
+            self._inflight.pop(token, None)
+            raise
 
     def _maybe_spawn(self, key: Any, builder, entry: dict[str, Any], now: float) -> None:
         """Spawn a refresh iff not already running, past backoff, and within concurrency cap.
@@ -352,20 +386,16 @@ class _SoftTtlCache:
         if int(entry.get("failures", 0)) > 0 and \
                 (now - float(entry.get("last_attempt_at", 0.0))) < self.retry_backoff_secs:
             return
-        if self._inflight_refreshes >= self.max_concurrent_refreshes:
+        if not self._refresh_slot_free_locked(now):
             return
+        was_refreshing = entry.get("refreshing")
         entry["refreshing"] = True
         entry["last_attempt_at"] = now
         entry["refresh_started_at"] = now
-        self._inflight_refreshes += 1
         try:
-            threading.Thread(
-                target=self._refresh, args=(key, builder),
-                name=f"{self.name}-refresh", daemon=True,
-            ).start()
+            self._start_refresh_locked(key, builder, now, f"{self.name}-refresh")
         except BaseException:
-            self._inflight_refreshes = max(0, self._inflight_refreshes - 1)
-            entry["refreshing"] = False
+            entry["refreshing"] = was_refreshing
             raise
 
     def get(
@@ -389,17 +419,24 @@ class _SoftTtlCache:
                 # Not fresh: try to refresh (gated by backoff and concurrency cap), serve current value.
                 self._maybe_spawn(key, builder, entry, now)
                 if entry.get("has_success"):
-                    status = "stale" if entry.get("refreshing") else "degraded"
+                    # Not refreshing with no failures means every refresh slot
+                    # was busy: the value is stale and the next request retries.
+                    status = (
+                        "stale"
+                        if entry.get("refreshing") or not int(entry.get("failures", 0))
+                        else "degraded"
+                    )
                 else:
                     status = "warming" if entry.get("refreshing") else "degraded"
                 return entry["value"], status
 
             if cold_async:
                 value = cold_value() if callable(cold_value) else cold_value
-                if self._inflight_refreshes >= self.max_concurrent_refreshes:
-                    # Concurrency cap reached: return warming payload as degraded
-                    # without allocating an unbounded cache entry or spawning a thread.
-                    return value, "degraded"
+                if not self._refresh_slot_free_locked(now):
+                    # Every refresh slot is busy: serve the placeholder without
+                    # storing an entry or starting a thread; the next request
+                    # for this key tries again.
+                    return value, "warming"
                 self._put_entry_locked(
                     key,
                     {
@@ -412,14 +449,10 @@ class _SoftTtlCache:
                         "has_success": False,
                     },
                 )
-                self._inflight_refreshes += 1
                 try:
-                    threading.Thread(
-                        target=self._refresh, args=(key, builder),
-                        name=f"{self.name}-cold-refresh", daemon=True,
-                    ).start()
+                    self._start_refresh_locked(
+                        key, builder, now, f"{self.name}-cold-refresh")
                 except BaseException:
-                    self._inflight_refreshes = max(0, self._inflight_refreshes - 1)
                     self._entries.pop(key, None)
                     raise
                 return value, "warming"
@@ -439,7 +472,7 @@ class _SoftTtlCache:
             )
         return value, "cold"
 
-    def _refresh(self, key: Any, builder) -> None:
+    def _refresh(self, key: Any, builder, token: int | None = None) -> None:
         try:
             value = builder()
             with self._lock:
@@ -467,7 +500,7 @@ class _SoftTtlCache:
                     entry["last_attempt_at"] = time.monotonic()
         finally:
             with self._lock:
-                self._inflight_refreshes = max(0, self._inflight_refreshes - 1)
+                self._inflight.pop(token, None)
 
 
 def _now_iso_ms() -> str:
