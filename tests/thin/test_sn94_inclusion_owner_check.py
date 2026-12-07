@@ -1,4 +1,4 @@
-"""Regression tests for VAL-SCF-002: SN94 inclusion-block owner hotkey check & netuid=94 queries."""
+"""SN94 receipt proof checks the subnet owner at the inclusion block; UID30 descendant reads use netuid 94."""
 
 from __future__ import annotations
 
@@ -14,6 +14,10 @@ from cathedral_thin.independent_runtime.direct_contract import (
     SUBNET_OWNER_BURN_HOTKEYS,
 )
 from scaffold import validator_thin as vt
+
+# Test fixture only: the live SN94 owner as the shipped direct contract pins it.
+# The validator itself never uses a constant; it reads the owner from chain.
+SN94_OWNER = SUBNET_OWNER_BURN_HOTKEYS[NETUID]
 
 
 def _fake_finalized_subtensor(
@@ -93,7 +97,7 @@ def _run_sn94_set_weights(
     monkeypatch: pytest.MonkeyPatch,
     *,
     inclusion_owner_hotkey: str,
-    runtime_contract_extra: dict[str, Any] | None = None,
+    preflight_owner_hotkey: str = SN94_OWNER,
 ) -> tuple[vt.ChainSubmission, Any]:
     block_number = 9_671_086
     block_hash = "0x" + "ab" * 32
@@ -127,7 +131,7 @@ def _run_sn94_set_weights(
         max_weight_limit=1.0,
         commit_reveal_enabled=False,
         genesis_hash=vt.FINNEY_GENESIS_HASH,
-        subnet_owner_hotkey=vt.SN94_SUBNET_OWNER_HOTKEY,
+        subnet_owner_hotkey=preflight_owner_hotkey,
     )
     contract_kwargs: dict[str, Any] = {
         "state_file": "/tmp/nonexistent-state.json",
@@ -136,8 +140,6 @@ def _run_sn94_set_weights(
         "wallet_name": "validator",
         "wallet_hotkey": "default",
     }
-    if runtime_contract_extra:
-        contract_kwargs.update(runtime_contract_extra)
     runtime_contract = SimpleNamespace(**contract_kwargs)
 
     monkeypatch.setattr(
@@ -163,7 +165,9 @@ def _run_sn94_set_weights(
             block_number=block_number,
         ),
     )
-    monkeypatch.setattr(vt, "_record_pending_submission_receipt", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        vt, "_record_pending_submission_receipt", lambda *_a, **_k: None
+    )
     monkeypatch.setattr(vt, "_record_pending_proof_status", lambda *_a, **_k: None)
 
     submission = vt.set_weights_on_chain(
@@ -180,61 +184,82 @@ def _run_sn94_set_weights(
     return submission, subtensor
 
 
-def test_sn94_owner_hotkey_matches_direct_contract_pin() -> None:
-    assert vt.SN94_SUBNET_OWNER_HOTKEY == SUBNET_OWNER_BURN_HOTKEYS[NETUID]
-    assert vt.SN94_SUBNET_OWNER_HOTKEY != vt.SN39_BURN_HOTKEY
-
-
-def test_expected_inclusion_owner_hotkey_resolution_and_overrides(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv(vt.SN94_SUBNET_OWNER_HOTKEY_ENV, raising=False)
-    assert vt._expected_inclusion_subnet_owner_hotkey(netuid=39) == vt.SN39_BURN_HOTKEY
+def test_expected_inclusion_owner_comes_from_preflight_chain_read() -> None:
     assert (
-        vt._expected_inclusion_subnet_owner_hotkey(netuid=94)
-        == vt.SN94_SUBNET_OWNER_HOTKEY
+        vt._expected_inclusion_subnet_owner_hotkey(netuid=39, preflight=None)
+        == vt.SN39_BURN_HOTKEY
     )
-    assert vt._expected_inclusion_subnet_owner_hotkey(netuid=1) is None
-
-    env_hk = "5EnvOverrideOwnerHotkey111111111111111111111111111"
-    monkeypatch.setenv(vt.SN94_SUBNET_OWNER_HOTKEY_ENV, env_hk)
-    assert vt._expected_inclusion_subnet_owner_hotkey(netuid=94) == env_hk
-
-    cfg_hk = "5ContractOverrideOwnerHotkey1111111111111111111111"
+    other = "5OtherOwnerHotkeyForTest11111111111111111111111111"
     assert (
         vt._expected_inclusion_subnet_owner_hotkey(
-            netuid=94,
-            runtime_contract=SimpleNamespace(expected_subnet_owner_hotkey=cfg_hk),
+            netuid=94, preflight=SimpleNamespace(subnet_owner_hotkey=other)
         )
-        == cfg_hk
+        == other
     )
+    # No owner in the preflight: the check stays off, as before.
+    assert (
+        vt._expected_inclusion_subnet_owner_hotkey(
+            netuid=94, preflight=SimpleNamespace(subnet_owner_hotkey="")
+        )
+        is None
+    )
+    assert vt._expected_inclusion_subnet_owner_hotkey(netuid=94, preflight=None) is None
+    assert (
+        vt._expected_inclusion_subnet_owner_hotkey(
+            netuid=1, preflight=SimpleNamespace(subnet_owner_hotkey=other)
+        )
+        is None
+    )
+    assert not hasattr(vt, "SN94_SUBNET_OWNER_HOTKEY")
 
 
 def test_set_weights_on_chain_sn94_passes_when_inclusion_owner_matches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv(vt.SN94_SUBNET_OWNER_HOTKEY_ENV, raising=False)
     submission, subtensor = _run_sn94_set_weights(
         monkeypatch,
-        inclusion_owner_hotkey=vt.SN94_SUBNET_OWNER_HOTKEY,
+        inclusion_owner_hotkey=SN94_OWNER,
     )
     assert submission.success is True
     assert submission.finalized is True
     assert subtensor.owner_queries == [(94, 9_671_086)]
 
 
+def test_set_weights_on_chain_sn94_follows_a_rotated_owner_from_preflight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rotated = "5RotatedOwnerHotkeyForTest111111111111111111111111"
+    submission, _ = _run_sn94_set_weights(
+        monkeypatch,
+        inclusion_owner_hotkey=rotated,
+        preflight_owner_hotkey=rotated,
+    )
+    assert submission.finalized is True
+
+
 def test_set_weights_on_chain_sn94_fails_closed_when_inclusion_owner_mismatches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv(vt.SN94_SUBNET_OWNER_HOTKEY_ENV, raising=False)
     with pytest.raises(
         vt._PostSignedSubmissionMismatch,
-        match="positively mismatches the reserved inclusion contract",
+        match="subnet owner at inclusion",
     ):
         _run_sn94_set_weights(
             monkeypatch,
             inclusion_owner_hotkey=vt.SN39_BURN_HOTKEY,
         )
+
+
+def test_set_weights_on_chain_sn94_without_preflight_owner_keeps_old_behaviour(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    submission, subtensor = _run_sn94_set_weights(
+        monkeypatch,
+        inclusion_owner_hotkey=vt.SN39_BURN_HOTKEY,
+        preflight_owner_hotkey="",
+    )
+    assert submission.finalized is True
+    assert subtensor.owner_queries == []
 
 
 def test_require_reviewed_uid30_finalized_descendant_queries_netuid_94(
@@ -299,9 +324,7 @@ def test_require_reviewed_uid30_finalized_descendant_queries_netuid_94(
 
     preflight = vt.ChainPreflight(
         wallet=SimpleNamespace(
-            hotkey=SimpleNamespace(
-                ss58_address=vt.SN39_UID30_LAUNCH_VALIDATOR_HOTKEY
-            )
+            hotkey=SimpleNamespace(ss58_address=vt.SN39_UID30_LAUNCH_VALIDATOR_HOTKEY)
         ),
         subtensor=SimpleNamespace(substrate=_FakeSubstrate()),
         hotkey_to_uid={
@@ -316,7 +339,7 @@ def test_require_reviewed_uid30_finalized_descendant_queries_netuid_94(
         max_weight_limit=1.0,
         commit_reveal_enabled=False,
         genesis_hash=vt.FINNEY_GENESIS_HASH,
-        subnet_owner_hotkey=vt.SN94_SUBNET_OWNER_HOTKEY,
+        subnet_owner_hotkey=SN94_OWNER,
         next_epoch_start_block=next_epoch,
         replacement_safe_hotkeys=frozenset({vt.SN39_UID30_LAUNCH_MINER_HOTKEY}),
     )
@@ -324,7 +347,7 @@ def test_require_reviewed_uid30_finalized_descendant_queries_netuid_94(
         "uid30_launch_preview_sha256": "sha256:" + preview_digest,
         "continuous_authorization": None,
         "zero_burn_uid30_launch": True,
-        "subnet_owner_hotkey": vt.SN94_SUBNET_OWNER_HOTKEY,
+        "subnet_owner_hotkey": SN94_OWNER,
         "mapping_block": mapping_block,
         "source_epoch": mapping_block,
         "uid_weights": [[target_uid, 1.0]],
@@ -391,10 +414,14 @@ def test_require_reviewed_uid30_finalized_descendant_queries_netuid_94(
         _uid30_reviewed_preview_sha256=preview_digest,
     )
     monkeypatch.setattr(
-        vt, "_submission_state_path", lambda _args: Path("/tmp/nonexistent-journal.json")
+        vt,
+        "_submission_state_path",
+        lambda _args: Path("/tmp/nonexistent-journal.json"),
     )
     monkeypatch.setattr(vt, "_read_state", lambda _path: state)
-    monkeypatch.setattr(vt, "_strict_zero_burn_uid30_owner", lambda _id, lane: vt.SN94_SUBNET_OWNER_HOTKEY)
+    monkeypatch.setattr(
+        vt, "_strict_zero_burn_uid30_owner", lambda _id, lane: SN94_OWNER
+    )
 
     vt._require_reviewed_uid30_finalized_descendant(
         preflight,

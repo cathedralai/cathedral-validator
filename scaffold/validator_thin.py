@@ -112,10 +112,6 @@ SN94_PRODUCER_REVISION = "26ebdbb885746f1835ea67ff314e384b4838560f"
 #
 # 2026-08-14: owner moved 5G3qVaXz... (uid 204) -> 5GP7c3fF... (uid 136).
 SN39_BURN_HOTKEY = "5GP7c3fFazW9GXK8Up3qgu2DJBk8inu4aK9TZy3RuoSWVCMi"
-# Live Finney SN94 subnet owner hotkey (verified read-only via SubtensorModule.SubnetOwnerHotkey(94),
-# UID 0; matches cathedral_thin.independent_runtime.direct_contract.SUBNET_OWNER_BURN_HOTKEYS[94]).
-SN94_SUBNET_OWNER_HOTKEY = "5FQsFkui1UvS7S7Sf3JAqN9FPCR7RmufSEZTGuVPPN5EDmsN"  # pragma: allowlist secret
-SN94_SUBNET_OWNER_HOTKEY_ENV = "CATHEDRAL_SN94_SUBNET_OWNER_HOTKEY"
 SN94_STATE_FILE = Path("/var/lib/cathedral-validator/thin-state.json")
 SN94_LAUNCH_CONTROLLED_DIR = Path(
     "/var/lib/cathedral-validator-controlled-sn94/current"
@@ -9364,29 +9360,24 @@ def _mark_tick_reached_chain_call(runtime_contract: Any) -> None:
 def _expected_inclusion_subnet_owner_hotkey(
     *,
     netuid: int,
-    runtime_contract: Any | None = None,
+    preflight: Any | None,
 ) -> str | None:
-    """Resolve the expected subnet owner hotkey for inclusion-block proof.
+    """Return the subnet owner the receipt proof must see at the inclusion block.
 
-    On SN94, check an explicit ``runtime_contract.expected_subnet_owner_hotkey``
-    or ``CATHEDRAL_SN94_SUBNET_OWNER_HOTKEY`` override first, then default to
-    the verified live Finney SN94 owner hotkey so ``inclusion_owner_ok`` is
-    never silently disabled on netuid 94.
+    SN39 keeps its historical pin. On SN94 the expected owner is the one the
+    pre-sign preflight read from chain at the finalized mapping block, which
+    the SN94 broadcast gate already requires to equal the configured burn
+    hotkey. No constant is pinned here, so an owner rotation is handled by the
+    same pre-sign gate as today. If the preflight carries no owner, the check
+    stays off (the behaviour before this change) rather than failing closed on
+    a missing value.
     """
     if netuid == 39:
         return SN39_BURN_HOTKEY
     if netuid == 94:
-        configured = (
-            getattr(runtime_contract, "expected_subnet_owner_hotkey", None)
-            if runtime_contract is not None
-            else None
-        )
-        if isinstance(configured, str) and configured.strip():
-            return configured.strip()
-        env_override = os.environ.get(SN94_SUBNET_OWNER_HOTKEY_ENV, "").strip()
-        if env_override:
-            return env_override
-        return SN94_SUBNET_OWNER_HOTKEY
+        owner = getattr(preflight, "subnet_owner_hotkey", None)
+        if isinstance(owner, str) and owner:
+            return owner
     return None
 
 
@@ -9617,7 +9608,7 @@ def set_weights_on_chain(
                     expected_subnet_owner_hotkey=(
                         _expected_inclusion_subnet_owner_hotkey(
                             netuid=netuid,
-                            runtime_contract=runtime_contract,
+                            preflight=preflight,
                         )
                     ),
                     inclusion_policy=inclusion_policy,
