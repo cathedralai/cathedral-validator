@@ -2404,8 +2404,12 @@ def _revalidate_launch_after_rewarded_set_replay(
         wallet_name=args.wallet_name,
         wallet_hotkey=args.wallet_hotkey,
     )
-    _validate_resolved_chain_contract(args, fresh, require_sn94_identity=True)
-    _bind_submission_identity(args, fresh)
+    try:
+        _validate_resolved_chain_contract(args, fresh, require_sn94_identity=True)
+        _bind_submission_identity(args, fresh)
+    except BaseException:
+        _close_preflight(fresh)
+        raise
     if fresh.block is None:
         raise wire.VectorError("fresh launch preflight has no finalized block")
     valid_from = getattr(audit, "report_valid_from_block", None)
@@ -2870,45 +2874,50 @@ def run_launch_preflight(args: Any, *, approval_out: Path) -> dict[str, Any]:
         wallet_name=args.wallet_name,
         wallet_hotkey=args.wallet_hotkey,
     )
-    _validate_resolved_chain_contract(args, preflight, require_sn94_identity=True)
-    _bind_submission_identity(args, preflight)
-    uid_weights = vector_to_uid_weights(
-        payload,
-        preflight.hotkey_to_uid,
-        require_policy=args.require_policy,
-    )
-    _validate_chain_constraints(uid_weights, preflight)
-    burn_hotkey = (payload.get("burn_snapshot") or {}).get("burn_hotkey")
-    burn_uid = preflight.hotkey_to_uid.get(burn_hotkey)
-    _require_no_validator_compute_reward(
-        uid_weights,
-        preflight=preflight,
-        burn_uid=burn_uid,
-    )
-    audit = _run_launch_rewarded_set_gate(
-        args,
-        payload=payload,
-        uid_weights=uid_weights,
-        hotkey_to_uid=preflight.hotkey_to_uid,
-        current_block=int(preflight.block),
-        state_file=Path(args.state_file),
-        state=state,
-        persist=False,
-    )
-    fresh, hotkey_to_uid, uid_weights = _revalidate_launch_after_rewarded_set_replay(
-        args,
-        payload=payload,
-        audit=audit,
-        fence_version=fence,
-    )
-    approval = _build_launch_approval(
-        args,
-        payload=payload,
-        audit=audit,
-        preflight=fresh,
-        uid_weights=uid_weights,
-        hotkey_to_uid=hotkey_to_uid,
-    )
+    fresh = None
+    try:
+        _validate_resolved_chain_contract(args, preflight, require_sn94_identity=True)
+        _bind_submission_identity(args, preflight)
+        uid_weights = vector_to_uid_weights(
+            payload,
+            preflight.hotkey_to_uid,
+            require_policy=args.require_policy,
+        )
+        _validate_chain_constraints(uid_weights, preflight)
+        burn_hotkey = (payload.get("burn_snapshot") or {}).get("burn_hotkey")
+        burn_uid = preflight.hotkey_to_uid.get(burn_hotkey)
+        _require_no_validator_compute_reward(
+            uid_weights,
+            preflight=preflight,
+            burn_uid=burn_uid,
+        )
+        audit = _run_launch_rewarded_set_gate(
+            args,
+            payload=payload,
+            uid_weights=uid_weights,
+            hotkey_to_uid=preflight.hotkey_to_uid,
+            current_block=int(preflight.block),
+            state_file=Path(args.state_file),
+            state=state,
+            persist=False,
+        )
+        fresh, hotkey_to_uid, uid_weights = _revalidate_launch_after_rewarded_set_replay(
+            args,
+            payload=payload,
+            audit=audit,
+            fence_version=fence,
+        )
+        approval = _build_launch_approval(
+            args,
+            payload=payload,
+            audit=audit,
+            preflight=fresh,
+            uid_weights=uid_weights,
+            hotkey_to_uid=hotkey_to_uid,
+        )
+    finally:
+        _close_preflight(fresh)
+        _close_preflight(preflight)
     _write_root_launch_approval(approval_out, approval)
     _get_events(args).event(
         "LAUNCH_PREFLIGHT_APPROVED",
@@ -5813,6 +5822,26 @@ def _chain_preflight_unbounded(
 
         wallet = _bt_wallet(bt)(name=wallet_name, hotkey=wallet_hotkey)
         subtensor = _bt_subtensor(bt)(network=target)
+    try:
+        return _populate_chain_preflight(
+            wallet=wallet,
+            subtensor=subtensor,
+            netuid=netuid,
+            target=target,
+        )
+    except BaseException:
+        _close_subtensor(subtensor)
+        raise
+
+
+def _populate_chain_preflight(
+    *,
+    wallet: Any,
+    subtensor: Any,
+    netuid: int,
+    target: str,
+) -> ChainPreflight:
+    with _isolated_argv():
         finalized_block, _finalized_hash = _finalized_chain_head(subtensor)
         metagraph = subtensor.metagraph(netuid, block=finalized_block)
     raw_uids = (
@@ -9404,6 +9433,7 @@ def set_weights_on_chain(
     vals = [w for _, w in ordered]
     primary_call_started = False
     attempt_id: str | None = None
+    owned_preflight: ChainPreflight | None = None
     try:
         wire_uids, wire_values = _wire_weights(uids, vals)
         if not broadcast and preflight is None:
@@ -9440,6 +9470,7 @@ def set_weights_on_chain(
                 wallet_hotkey=wallet_hotkey,
                 deadline_secs=deadline_secs,
             )
+            owned_preflight = preflight
         if broadcast and netuid == 94:
             _authorize_sn94_chain_submission(
                 runtime_contract,
@@ -9676,6 +9707,8 @@ def set_weights_on_chain(
                 "reconcile this signed hash and must not submit again"
             ) from exc
         raise
+    finally:
+        _close_preflight(owned_preflight)
     # newer bittensor returns an ExtrinsicResponse object (truthy even on
     # failure) — judge success by the field, not truthiness.
     block_number = response_values.get("block_number")
@@ -9830,8 +9863,38 @@ def _chain_connection(network: str):
     finally:
         # A failed close must never fail the tick: the caller's work is already
         # done, and a raise here would mask the real result.
+        _close_subtensor(subtensor)
+
+
+def _close_subtensor(subtensor: Any) -> None:
+    """Close a bittensor Subtensor websocket/substrate deterministically.
+
+    A failed close must never mask the caller's result or exception.
+    """
+    if subtensor is None:
+        return
+    close = getattr(subtensor, "close", None)
+    if callable(close):
         with contextlib.suppress(Exception):
-            subtensor.close()
+            close()
+        return
+    substrate = getattr(subtensor, "substrate", None)
+    sub_close = getattr(substrate, "close", None)
+    if callable(sub_close):
+        with contextlib.suppress(Exception):
+            sub_close()
+
+
+def _close_preflight(preflight: Any) -> None:
+    if preflight is not None:
+        _close_subtensor(getattr(preflight, "subtensor", None))
+
+
+def _close_tick_preflight(args: Any) -> None:
+    preflight = getattr(args, "_tick_preflight", None)
+    if preflight is not None:
+        args._tick_preflight = None
+        _close_preflight(preflight)
 
 
 def _block_hash_lookup(network: str):
@@ -9936,25 +9999,30 @@ def tick(args) -> bool:
             f"got provenance={provenance_mode_early!r}"
         )
     _lifecycle("FEED fetch", f"source={_feed_label(args.publisher_url)}")
-    _prepare_tick_preflight(args)
-    with _thin_tick_lock(args):
-        args._continuous_submission_authorization = None
-        if (
-            bool(getattr(args, "broadcast", False))
-            and _continuous_transition_required(args)
-            and not bool(getattr(args, "require_full_provenance_for_broadcast", False))
-        ):
-            args._continuous_submission_authorization = (
-                _require_continuous_launch_transition(args)
-            )
-            # The public seal can require archive/network work. Refresh every
-            # mutable chain fact after it, while still holding the shared lock.
-            _prepare_tick_preflight(args)
-        # A missing or invalid signed feed leaves a relay with no vector to
-        # submit. Propagate the classified failure so the run loop records the
-        # refusal and retries on its normal cadence. Never change submission
-        # authority at tick time.
-        return _thin_tick_locked(args)
+    try:
+        _prepare_tick_preflight(args)
+        with _thin_tick_lock(args):
+            args._continuous_submission_authorization = None
+            if (
+                bool(getattr(args, "broadcast", False))
+                and _continuous_transition_required(args)
+                and not bool(
+                    getattr(args, "require_full_provenance_for_broadcast", False)
+                )
+            ):
+                args._continuous_submission_authorization = (
+                    _require_continuous_launch_transition(args)
+                )
+                # The public seal can require archive/network work. Refresh every
+                # mutable chain fact after it, while still holding the shared lock.
+                _prepare_tick_preflight(args)
+            # A missing or invalid signed feed leaves a relay with no vector to
+            # submit. Propagate the classified failure so the run loop records the
+            # refusal and retries on its normal cadence. Never change submission
+            # authority at tick time.
+            return _thin_tick_locked(args)
+    finally:
+        _close_tick_preflight(args)
 
 
 class _FeedUnavailableForThin(wire.VectorError):
@@ -10071,7 +10139,12 @@ def _thin_tick_locked(args) -> bool:
                 wallet_name=args.wallet_name,
                 wallet_hotkey=args.wallet_hotkey,
             )
-            _bind_submission_identity(args, preflight)
+            try:
+                _bind_submission_identity(args, preflight)
+            except BaseException:
+                _close_preflight(preflight)
+                raise
+            args._tick_preflight = preflight
         hk2uid = preflight.hotkey_to_uid
         tick_block = preflight.block
     try:
@@ -10125,7 +10198,10 @@ def _thin_tick_locked(args) -> bool:
             uid_weights=uid_weights,
             hotkey_to_uid=hk2uid,
         )
+        prior_preflight = getattr(args, "_tick_preflight", None)
         args._tick_preflight = preflight
+        if prior_preflight is not None and prior_preflight is not preflight:
+            _close_preflight(prior_preflight)
         tick_block = preflight.block
     elif provenance_mode == "shadow":
         # ONE metagraph snapshot supplies the UID map and the current
@@ -10518,6 +10594,7 @@ def _validate_resolved_chain_contract(
 
 def _prepare_tick_preflight(args: Any) -> None:
     """Resolve canonical submission identity before taking its shared lock."""
+    _close_tick_preflight(args)
     if bool(getattr(args, "offline", False)):
         args._tick_preflight = None
         return
@@ -10527,8 +10604,12 @@ def _prepare_tick_preflight(args: Any) -> None:
         wallet_name=args.wallet_name,
         wallet_hotkey=args.wallet_hotkey,
     )
-    _validate_resolved_chain_contract(args, preflight)
-    _bind_submission_identity(args, preflight)
+    try:
+        _validate_resolved_chain_contract(args, preflight)
+        _bind_submission_identity(args, preflight)
+    except BaseException:
+        _close_preflight(preflight)
+        raise
     args._tick_preflight = preflight
 
 
@@ -12087,8 +12168,12 @@ def _recover_pending_launch_receipt(
             f"{stable_error(exc)}",
             fenced_attempt=False,
         ) from exc
-    recovery_lock = _pending_recovery_tick_lock(args)
-    recovery_lock.__enter__()
+    try:
+        recovery_lock = _pending_recovery_tick_lock(args)
+        recovery_lock.__enter__()
+    except BaseException:
+        _close_tick_preflight(args)
+        raise
     # Reporting-only: whether the journal has actually named a signed attempt
     # by the time something fails below. Nothing branches on it except the
     # remediation text.
@@ -12557,6 +12642,7 @@ def _recover_pending_launch_receipt(
         ) from exc
     finally:
         recovery_lock.__exit__(*sys.exc_info())
+        _close_tick_preflight(args)
 
 
 def _match_signed_public_release_to_launch(
@@ -12706,6 +12792,15 @@ def reconcile_launch_transition(args: Any) -> dict[str, Any]:
         wallet_name=args.wallet_name,
         wallet_hotkey=args.wallet_hotkey,
     )
+    try:
+        return _reconcile_launch_transition_with_preflight(args, preflight)
+    finally:
+        _close_preflight(preflight)
+
+
+def _reconcile_launch_transition_with_preflight(
+    args: Any, preflight: ChainPreflight
+) -> dict[str, Any]:
     _validate_resolved_chain_contract(
         args,
         preflight,
