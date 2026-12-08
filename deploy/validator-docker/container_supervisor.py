@@ -11,12 +11,14 @@ talks back through a Unix socket instead of systemctl.
 from __future__ import annotations
 
 import argparse
+import array
 import json
 import os
 import pwd
 import secrets
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -25,6 +27,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 
 VALIDATOR_USER = "cathedral-validator"
+UPDATER_USER = "cathedral-updater"
 HOTKEY_SOURCE = Path("/run/secrets/hotkey")
 HOTKEY_DEST = Path("/run/cathedral-validator-wallet/validator/hotkeys/default")
 SNP_SOURCE = Path("/etc/cathedral/snp-policy.json")
@@ -45,6 +48,9 @@ IMAGE_BOOTSTRAP = Path(
 INSTALL_ROOT = Path("/opt/cathedral-validator")
 STATE_ROOT = Path("/var/lib/cathedral-validator-update")
 VALIDATOR_HOME = Path("/var/lib/cathedral-validator")
+JOURNAL_SCOPE_RELATIVE = Path(
+    ".local/state/cathedral-validator/direct-writer/finney-sn94-mechanism-0"
+)
 VOLUME_ROOT = Path("/var/lib/cathedral")
 CONTROL_SOCKET = Path("/run/cathedral/service.sock")
 SUPERVISOR_STATE = Path("/run/cathedral/supervisor.json")
@@ -58,7 +64,16 @@ UPDATE_INTERVAL_SECONDS = 60 * 60
 UPDATE_JITTER_SECONDS = 5 * 60
 VALIDATOR_RESTART_DELAY_SECONDS = 15
 DEFAULT_INTERVAL_SECONDS = "1500"
-CONTROL_ACTIONS = frozenset({"restart", "stop"})
+CONTROL_ACTIONS = frozenset(
+    {
+        "restart",
+        "stop",
+        "prepare-journal",
+        "open-cycle-lock",
+        "open-journal",
+        "open-identity",
+    }
+)
 
 
 class SupervisorRefused(ValueError):
@@ -289,6 +304,67 @@ def drop_validator_command(command: Sequence[str], *, uid: int, gid: int) -> lis
     ]
 
 
+def drop_updater_command(command: Sequence[str], *, uid: int, gid: int) -> list[str]:
+    """Run the container updater under its dedicated unprivileged UID with zero caps.
+
+    Separating the updater UID from root (0) and the validator UID (910) keeps
+    both /run/secrets/hotkey (behind 0700 root:root /run/secrets) and the
+    validator's 0400 hotkey copy inaccessible to the updater, while letting the
+    updater own its release and state trees on the volume.
+    """
+
+    return drop_validator_command(command, uid=uid, gid=gid)
+
+
+def _chown_tree_nofollow(root: Path, *, uid: int, gid: int) -> None:
+    """Assign ownership of an existing volume tree without following symlinks."""
+
+    if root.is_symlink():
+        raise SupervisorRefused(f"{root} must not be a symlink")
+    os.lchown(root, uid, gid)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        for name in (*dirnames, *filenames):
+            os.lchown(base / name, uid, gid)
+
+
+def _lock_hotkey_directories(
+    *,
+    source_parent: Path,
+    dest_parent: Path,
+    validator_uid: int,
+    validator_gid: int,
+) -> None:
+    """Make the hotkey copy's directory validator-only, and /run/secrets root-only.
+
+    /run/secrets is changed only when it is a plain directory inside the
+    container (the documented single-file mount). When an operator mounts a
+    host directory there, its permissions belong to the host and are left
+    alone; a read-only root is left alone too. The validator's own copy is
+    always 0400 in a 0700 validator-owned directory.
+    """
+
+    os.chown(dest_parent, validator_uid, validator_gid)
+    os.chmod(dest_parent, 0o700)
+    if os.path.ismount(source_parent):
+        print(
+            "CATHEDRAL_VALIDATOR_SUPERVISOR_NOTICE "
+            f"{source_parent} is a mounted directory, so its permissions are "
+            "left unchanged; mount only the hotkey file at /run/secrets/hotkey",
+            flush=True,
+        )
+        return
+    try:
+        os.chown(source_parent, 0, 0)
+        os.chmod(source_parent, 0o700)
+    except OSError as exc:
+        print(
+            "CATHEDRAL_VALIDATOR_SUPERVISOR_NOTICE "
+            f"{source_parent} permissions were left unchanged ({exc.strerror})",
+            flush=True,
+        )
+
+
 class Supervisor:
     """Own the validator and updater children inside one container."""
 
@@ -321,6 +397,181 @@ class Supervisor:
             ) from exc
         return account.pw_uid, account.pw_gid
 
+    def updater_uid_gid(self) -> tuple[int, int]:
+        try:
+            account = pwd.getpwnam(UPDATER_USER)
+        except KeyError as exc:
+            raise SupervisorRefused(
+                "cathedral-updater service account does not exist"
+            ) from exc
+        return account.pw_uid, account.pw_gid
+
+    def _journal_path(self) -> Path:
+        if (
+            not self.expected_hotkey
+            or len(self.expected_hotkey) > 64
+            or not self.expected_hotkey.isascii()
+            or not self.expected_hotkey.isalnum()
+        ):
+            raise SupervisorRefused("expected validator hotkey is not path-safe")
+        return (
+            VALIDATOR_HOME
+            / JOURNAL_SCOPE_RELATIVE
+            / self.expected_hotkey
+            / "state.json"
+        )
+
+    def _prepare_validator_journal(self) -> None:
+        """Create the initial idle journal and cycle.lock owned by validator UID."""
+
+        uid, gid = self.validator_uid_gid()
+        journal = self._journal_path()
+        parent = journal.parent
+        current = VALIDATOR_HOME
+        for part in parent.relative_to(VALIDATOR_HOME).parts:
+            current = current / part
+            if current.is_symlink():
+                raise SupervisorRefused("bootstrap journal parent is a symlink")
+            current.mkdir(mode=0o700, exist_ok=True)
+            os.chown(current, uid, gid)
+            os.chmod(current, 0o700)
+        allowed = {"state.json", "cycle.lock", "process.lock", "state.lock"}
+        if any(entry.name not in allowed for entry in parent.iterdir()):
+            raise SupervisorRefused("bootstrap journal directory is not clean")
+        initial = (
+            json.dumps(
+                {
+                    "schema": "cathedral_direct_validator_state_v1",
+                    "pending": None,
+                    "last_attempt": None,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("ascii")
+            + b"\n"
+        )
+        if journal.exists() or journal.is_symlink():
+            if journal.is_symlink():
+                raise SupervisorRefused("bootstrap journal is a symlink")
+        else:
+            fd = os.open(journal, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, initial)
+                os.fsync(fd)
+                os.fchown(fd, uid, gid)
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+        cycle_lock = journal.with_name("cycle.lock")
+        if cycle_lock.exists() or cycle_lock.is_symlink():
+            if cycle_lock.is_symlink():
+                raise SupervisorRefused("bootstrap cycle lock is a symlink")
+        else:
+            fd = os.open(cycle_lock, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            try:
+                os.fsync(fd)
+                os.fchown(fd, uid, gid)
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+        for path in (journal, cycle_lock):
+            meta = path.stat()
+            if (
+                not stat.S_ISREG(meta.st_mode)
+                or meta.st_uid != uid
+                or meta.st_gid != gid
+                or stat.S_IMODE(meta.st_mode) != 0o600
+            ):
+                raise SupervisorRefused(
+                    "bootstrap journal or cycle lock is not owner-only"
+                )
+        directory = os.open(parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    def _open_validator_journal_fd(self) -> int:
+        uid, _gid = self.validator_uid_gid()
+        journal = self._journal_path()
+        flags = os.O_RDONLY | os.O_CLOEXEC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(journal, flags)
+        except OSError as exc:
+            raise SupervisorRefused("direct writer journal is unavailable") from exc
+        try:
+            meta = os.fstat(fd)
+            if (
+                not stat.S_ISREG(meta.st_mode)
+                or meta.st_uid != uid
+                or stat.S_IMODE(meta.st_mode) != 0o600
+                or meta.st_size > 1_048_576
+            ):
+                raise SupervisorRefused("direct writer journal is invalid")
+            return fd
+        except Exception:
+            os.close(fd)
+            raise
+
+    def _open_validator_cycle_lock_fd(self) -> tuple[int, int]:
+        uid, _gid = self.validator_uid_gid()
+        journal = self._journal_path()
+        cycle_lock = journal.with_name("cycle.lock")
+        flags = os.O_RDWR | os.O_CLOEXEC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            if journal.is_symlink():
+                raise SupervisorRefused("direct validator cycle lock is invalid")
+            journal_meta = journal.stat()
+            fd = os.open(cycle_lock, flags)
+        except SupervisorRefused:
+            raise
+        except OSError as exc:
+            raise SupervisorRefused(
+                "direct validator cycle lock is unavailable"
+            ) from exc
+        try:
+            lock_meta = os.fstat(fd)
+            if (
+                not stat.S_ISREG(journal_meta.st_mode)
+                or journal_meta.st_uid != uid
+                or stat.S_IMODE(journal_meta.st_mode) != 0o600
+                or not stat.S_ISREG(lock_meta.st_mode)
+                or lock_meta.st_uid != uid
+                or stat.S_IMODE(lock_meta.st_mode) != 0o600
+            ):
+                raise SupervisorRefused("direct validator cycle lock is invalid")
+            return fd, uid
+        except Exception:
+            os.close(fd)
+            raise
+
+    def _open_identity_fd(self) -> int:
+        flags = os.O_RDONLY | os.O_CLOEXEC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(IDENTITY_FILE, flags)
+        except OSError as exc:
+            raise SupervisorRefused("validator identity file is unavailable") from exc
+        try:
+            meta = os.fstat(fd)
+            if (
+                not stat.S_ISREG(meta.st_mode)
+                or stat.S_IMODE(meta.st_mode) & 0o077
+                or not 1 <= meta.st_size <= 4096
+            ):
+                raise SupervisorRefused(
+                    "validator identity file is not root-controlled"
+                )
+            return fd
+        except Exception:
+            os.close(fd)
+            raise
+
     def prepare(self) -> None:
         require_mounted_snp_policy()
         if not HOTKEY_SOURCE.is_file():
@@ -331,7 +582,14 @@ class Supervisor:
         ETC.mkdir(parents=True, exist_ok=True)
         os.chmod(ETC, 0o755)
         uid, gid = self.validator_uid_gid()
+        updater_uid, updater_gid = self.updater_uid_gid()
         copy_owned_file(HOTKEY_SOURCE, HOTKEY_DEST, uid=uid, gid=gid, mode=0o400)
+        _lock_hotkey_directories(
+            source_parent=HOTKEY_SOURCE.parent,
+            dest_parent=HOTKEY_DEST.parent,
+            validator_uid=uid,
+            validator_gid=gid,
+        )
         copy_owned_file(SNP_SOURCE, SNP_DEST, uid=0, gid=0, mode=0o644)
         if TDX_SOURCE.is_file():
             copy_owned_file(TDX_SOURCE, TDX_DEST, uid=0, gid=0, mode=0o644)
@@ -354,6 +612,12 @@ class Supervisor:
         key_source = Path(str(baked["runtime_release_key"]))
         if key_source != RUNTIME_KEY:
             copy_owned_file(key_source, RUNTIME_KEY, uid=0, gid=0, mode=0o644)
+        # Hand release and updater state trees to the unprivileged updater UID so
+        # updates succeed without root or DAC_OVERRIDE while root keeps policy keys.
+        _chown_tree_nofollow(VOLUME_ROOT / "releases", uid=updater_uid, gid=updater_gid)
+        os.chmod(VOLUME_ROOT / "releases", 0o755)
+        _chown_tree_nofollow(VOLUME_ROOT / "update", uid=updater_uid, gid=updater_gid)
+        os.chmod(VOLUME_ROOT / "update", 0o700)
         VALIDATOR_HOME.mkdir(parents=True, exist_ok=True)
         pex = VALIDATOR_HOME / "pex"
         pex.mkdir(parents=True, exist_ok=True)
@@ -361,20 +625,28 @@ class Supervisor:
         os.chmod(pex, 0o700)
         os.chown(pex, uid, gid)
         os.chown(VALIDATOR_HOME, uid, gid)
-        self._listen()
+        self._listen(updater_uid=updater_uid, updater_gid=updater_gid)
         self._run_updater(first_install=first_install, reconcile=not first_install)
         self.update_due = next_update_due(now=self.now(), first=True)
         self.first_update_scheduled = True
         self._persist_state()
 
-    def _listen(self) -> None:
+    def _listen(
+        self,
+        *,
+        updater_uid: int | None = None,
+        updater_gid: int | None = None,
+    ) -> None:
         CONTROL_SOCKET.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(CONTROL_SOCKET.parent, 0o755)
         if CONTROL_SOCKET.exists():
             CONTROL_SOCKET.unlink()
         self.control = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.control.bind(os.fspath(CONTROL_SOCKET))
+        if updater_uid is not None and updater_gid is not None:
+            os.chown(CONTROL_SOCKET, updater_uid, updater_gid)
         os.chmod(CONTROL_SOCKET, 0o600)
-        self.control.listen(1)
+        self.control.listen(4)
         self.control.setblocking(False)
 
     def _updater_argv(self, *, first_install: bool, reconcile: bool) -> list[str]:
@@ -408,7 +680,12 @@ class Supervisor:
         return argv
 
     def _run_updater(self, *, first_install: bool, reconcile: bool) -> None:
-        command = self._updater_argv(first_install=first_install, reconcile=reconcile)
+        updater_uid, updater_gid = self.updater_uid_gid()
+        command = drop_updater_command(
+            self._updater_argv(first_install=first_install, reconcile=reconcile),
+            uid=updater_uid,
+            gid=updater_gid,
+        )
         print(
             "CATHEDRAL_VALIDATOR_SUPERVISOR_UPDATER "
             f"first_install={str(first_install).lower()} "
@@ -489,11 +766,16 @@ class Supervisor:
         if action == "stop":
             self._stop_validator(grace_seconds=STOP_GRACE_SECONDS)
             return "ok"
-        self.validator_held_stop = None
-        if self.validator is not None:
-            self._stop_validator(grace_seconds=STOP_GRACE_SECONDS)
-        self.start_validator()
-        return "ok"
+        if action == "prepare-journal":
+            self._prepare_validator_journal()
+            return "ok"
+        if action == "restart":
+            self.validator_held_stop = None
+            if self.validator is not None:
+                self._stop_validator(grace_seconds=STOP_GRACE_SECONDS)
+            self.start_validator()
+            return "ok"
+        return "error: validator service command requires descriptor transfer"
 
     def accept_control(self) -> None:
         if self.control is None:
@@ -504,12 +786,41 @@ class Supervisor:
             return
         with conn:
             conn.settimeout(30)
+            fd_to_send: int | None = None
             try:
                 raw = conn.recv(32)
-                reply = self.handle_control(decode_control_action(raw))
+                action = decode_control_action(raw)
+                if action == "open-cycle-lock":
+                    fd_to_send, journal_uid = self._open_validator_cycle_lock_fd()
+                    reply = f"ok {journal_uid}"
+                elif action == "open-journal":
+                    fd_to_send = self._open_validator_journal_fd()
+                    reply = "ok"
+                elif action == "open-identity":
+                    fd_to_send = self._open_identity_fd()
+                    reply = "ok"
+                else:
+                    reply = self.handle_control(action)
             except (SupervisorRefused, OSError) as exc:
                 reply = f"error: {exc}"
-            conn.sendall(f"{reply}\n".encode("ascii"))
+            try:
+                payload = f"{reply}\n".encode("ascii")
+                if fd_to_send is not None:
+                    conn.sendmsg(
+                        [payload],
+                        [
+                            (
+                                socket.SOL_SOCKET,
+                                socket.SCM_RIGHTS,
+                                array.array("i", [fd_to_send]),
+                            )
+                        ],
+                    )
+                else:
+                    conn.sendall(payload)
+            finally:
+                if fd_to_send is not None:
+                    os.close(fd_to_send)
 
     def maybe_update(self) -> None:
         if self._stopping or self.now() < self.update_due:
@@ -521,16 +832,50 @@ class Supervisor:
         self.update_due = next_update_due(now=self.now(), first=False)
         self._persist_state()
 
+    def _signal_validator(self, process: Any, sig: signal.Signals) -> None:
+        try:
+            process.send_signal(sig)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            # The container drops CAP_KILL; PID1 keeps CAP_SETUID/CAP_SETGID,
+            # so drop to cathedral-validator's own uid/gid to signal its child.
+            uid, gid = self.validator_uid_gid()
+            command = drop_validator_command(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, sys; os.kill(int(sys.argv[1]), int(sys.argv[2]))",
+                    str(process.pid),
+                    str(int(sig)),
+                ],
+                uid=uid,
+                gid=gid,
+            )
+            result = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            if result.returncode != 0 and process.poll() is None:
+                detail = result.stderr.strip() or f"exit {result.returncode}"
+                raise PermissionError(
+                    f"unable to signal validator pid {process.pid}: {detail}"
+                )
+
     def _stop_validator(self, *, grace_seconds: int) -> None:
         process = self.validator
         if process is None or process.poll() is not None:
             self.validator = None
             return
-        process.send_signal(signal.SIGTERM)
+        self._signal_validator(process, signal.SIGTERM)
         try:
             process.wait(timeout=grace_seconds)
         except subprocess.TimeoutExpired:
-            process.kill()
+            self._signal_validator(process, signal.SIGKILL)
             process.wait(timeout=30)
         self.validator = None
 

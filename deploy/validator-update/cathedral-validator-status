@@ -209,10 +209,22 @@ def _read_controlled_file(
         os.close(descriptor)
 
 
-def _json_state(path: Path, *, maximum: int) -> dict[str, Any]:
+def _updater_state_owners() -> set[int]:
+    owners = {ROOT_UID}
+    if _container_mode():
+        try:
+            owners.add(pwd.getpwnam("cathedral-updater").pw_uid)
+        except KeyError:
+            pass
+    return owners
+
+
+def _json_state(
+    path: Path, *, maximum: int, owners: set[int] | None = None
+) -> dict[str, Any]:
     try:
         value = json.loads(
-            _read_controlled_file(path, maximum=maximum).decode("ascii"),
+            _read_controlled_file(path, maximum=maximum, owners=owners).decode("ascii"),
             object_pairs_hook=_strict_object,
         )
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -336,7 +348,9 @@ def _current_release() -> str | None:
 
 
 def _updater_summary() -> dict[str, Any]:
-    document = _json_state(UPDATER_STATE, maximum=MAX_STATE_BYTES)
+    document = _json_state(
+        UPDATER_STATE, maximum=MAX_STATE_BYTES, owners=_updater_state_owners()
+    )
     if set(document) != {"schema", "selected_channel", "channels", "pending"}:
         raise StatusUnavailable("updater state has unsupported fields")
     if document["schema"] != "cathedral_validator_updater_state_v3":
@@ -390,9 +404,14 @@ def _release_metadata_summary(now_unix: int) -> dict[str, Any]:
 
     unknown: dict[str, Any] = {"state": "UNKNOWN"}
     try:
-        document = _json_state(UPDATER_STATE, maximum=MAX_STATE_BYTES)
+        updater_owners = _updater_state_owners()
+        document = _json_state(
+            UPDATER_STATE, maximum=MAX_STATE_BYTES, owners=updater_owners
+        )
         raw = _read_controlled_file(
-            UPDATER_VERIFIED_METADATA, maximum=MAX_RELEASE_METADATA_BYTES
+            UPDATER_VERIFIED_METADATA,
+            maximum=MAX_RELEASE_METADATA_BYTES,
+            owners=updater_owners,
         )
         envelope = json.loads(raw.decode("ascii"), object_pairs_hook=_strict_object)
     except (StatusUnavailable, UnicodeDecodeError, json.JSONDecodeError):

@@ -531,22 +531,7 @@ def _require_owned_release_tree(
             raise UpdateRefused("release tree is not root-controlled")
 
 
-def require_idle_direct_writer_journal(path: Path) -> None:
-    """Refuse any update unless the exact direct writer journal is proved idle."""
-
-    if not path.is_absolute() or path.is_symlink():
-        raise UpdateRefused("direct writer journal path is invalid")
-    try:
-        metadata = path.stat()
-        raw = path.read_bytes()
-    except OSError as exc:
-        raise UpdateRefused("direct writer journal is unavailable") from exc
-    if (
-        not stat.S_ISREG(metadata.st_mode)
-        or stat.S_IMODE(metadata.st_mode) != 0o600
-        or metadata.st_size > 1_048_576
-    ):
-        raise UpdateRefused("direct writer journal is invalid")
+def _validate_idle_direct_writer_journal_bytes(raw: bytes) -> None:
     state = _strict_json(raw, label="direct writer journal")
     if (
         set(state) != {"schema", "pending", "last_attempt"}
@@ -576,13 +561,54 @@ def require_idle_direct_writer_journal(path: Path) -> None:
         )
 
 
-def direct_writer_journal_path(
-    expected_hotkey: object,
-    *,
-    scope_root: Path = DEFAULT_DIRECT_JOURNAL_SCOPE_ROOT,
-) -> Path:
-    """Derive the only writer journal accepted for one public hotkey identity."""
+def require_idle_direct_writer_journal_fd(descriptor: int) -> None:
+    """Validate an open read-only descriptor to the direct writer journal."""
 
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+            or metadata.st_size > 1_048_576
+        ):
+            raise UpdateRefused("direct writer journal is invalid")
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        chunks: list[bytes] = []
+        remaining = 1_048_577
+        while remaining > 0:
+            chunk = os.read(descriptor, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError as exc:
+        raise UpdateRefused("direct writer journal is unavailable") from exc
+    if len(raw) > 1_048_576:
+        raise UpdateRefused("direct writer journal is invalid")
+    _validate_idle_direct_writer_journal_bytes(raw)
+
+
+def require_idle_direct_writer_journal(path: Path) -> None:
+    """Refuse any update unless the exact direct writer journal is proved idle."""
+
+    if not path.is_absolute() or path.is_symlink():
+        raise UpdateRefused("direct writer journal path is invalid")
+    try:
+        metadata = path.stat()
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise UpdateRefused("direct writer journal is unavailable") from exc
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or stat.S_IMODE(metadata.st_mode) != 0o600
+        or metadata.st_size > 1_048_576
+    ):
+        raise UpdateRefused("direct writer journal is invalid")
+    _validate_idle_direct_writer_journal_bytes(raw)
+
+
+def _validate_expected_hotkey(expected_hotkey: object) -> str:
     if (
         not isinstance(expected_hotkey, str)
         or not 1 <= len(expected_hotkey) <= 64
@@ -590,13 +616,66 @@ def direct_writer_journal_path(
         or not expected_hotkey.isalnum()
     ):
         raise UpdateRefused("expected validator hotkey is not path-safe")
+    return expected_hotkey
+
+
+def direct_writer_journal_path(
+    expected_hotkey: object,
+    *,
+    scope_root: Path = DEFAULT_DIRECT_JOURNAL_SCOPE_ROOT,
+) -> Path:
+    """Derive the only writer journal accepted for one public hotkey identity."""
+
+    validated = _validate_expected_hotkey(expected_hotkey)
     if (
         not scope_root.is_absolute()
         or ".." in scope_root.parts
         or scope_root.is_symlink()
     ):
         raise UpdateRefused("direct writer journal scope is invalid")
-    return scope_root / expected_hotkey / "state.json"
+    return scope_root / validated / "state.json"
+
+
+def _parse_expected_hotkey_identity(raw: bytes) -> str:
+    if not 1 <= len(raw) <= 4096:
+        raise UpdateRefused("validator identity file is not root-controlled")
+    try:
+        lines = raw.decode("ascii").splitlines()
+    except UnicodeDecodeError as exc:
+        raise UpdateRefused("validator identity file is not ASCII") from exc
+    assignments = [line for line in lines if line and not line.startswith("#")]
+    prefix = "CATHEDRAL_VALIDATOR_EXPECTED_HOTKEY="
+    if (
+        len(assignments) != 1
+        or not assignments[0].startswith(prefix)
+        or assignments[0].count("=") != 1
+    ):
+        raise UpdateRefused("validator identity file has unexpected fields")
+    expected_hotkey = assignments[0][len(prefix) :]
+    return _validate_expected_hotkey(expected_hotkey)
+
+
+def load_expected_hotkey_identity_fd(
+    descriptor: int,
+    *,
+    expected_uid: int = 0,
+) -> str:
+    """Load one root-controlled public validator identity from an open FD."""
+
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != expected_uid
+            or stat.S_IMODE(metadata.st_mode) & 0o077
+            or not 1 <= metadata.st_size <= 4096
+        ):
+            raise UpdateRefused("validator identity file is not root-controlled")
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        raw = os.read(descriptor, 4097)
+    except OSError as exc:
+        raise UpdateRefused("validator identity file is unavailable") from exc
+    return _parse_expected_hotkey_identity(raw)
 
 
 def load_expected_hotkey_identity(
@@ -620,21 +699,7 @@ def load_expected_hotkey_identity(
         or not 1 <= len(raw) <= 4096
     ):
         raise UpdateRefused("validator identity file is not root-controlled")
-    try:
-        lines = raw.decode("ascii").splitlines()
-    except UnicodeDecodeError as exc:
-        raise UpdateRefused("validator identity file is not ASCII") from exc
-    assignments = [line for line in lines if line and not line.startswith("#")]
-    prefix = "CATHEDRAL_VALIDATOR_EXPECTED_HOTKEY="
-    if (
-        len(assignments) != 1
-        or not assignments[0].startswith(prefix)
-        or assignments[0].count("=") != 1
-    ):
-        raise UpdateRefused("validator identity file has unexpected fields")
-    expected_hotkey = assignments[0][len(prefix) :]
-    direct_writer_journal_path(expected_hotkey)
-    return expected_hotkey
+    return _parse_expected_hotkey_identity(raw)
 
 
 def _state_path(root: Path) -> Path:
@@ -1048,17 +1113,64 @@ class SignedReleaseUpdater:
         expected_uid: int = 0,
         fetcher: Callable[[str, int], bytes] | None = None,
         service_restarter: Callable[[Sequence[str]], None] | None = None,
+        journal_bridge: Any | None = None,
     ) -> None:
         self.install_root = install_root
         self.state_root = state_root
         self.expected_hotkey = expected_hotkey
-        self.journal = direct_writer_journal_path(
-            expected_hotkey,
-            scope_root=journal_scope_root,
-        )
+        if journal_bridge is not None:
+            validated = _validate_expected_hotkey(expected_hotkey)
+            if not journal_scope_root.is_absolute() or ".." in journal_scope_root.parts:
+                raise UpdateRefused("direct writer journal scope is invalid")
+            self.journal = journal_scope_root / validated / "state.json"
+        else:
+            self.journal = direct_writer_journal_path(
+                expected_hotkey,
+                scope_root=journal_scope_root,
+            )
         self.expected_uid = expected_uid
         self.fetcher = fetcher
         self.service_restarter = service_restarter
+        self.journal_bridge = journal_bridge
+
+    def _require_idle_journal(self) -> None:
+        if self.journal_bridge is None:
+            require_idle_direct_writer_journal(self.journal)
+            return
+        descriptor = self.journal_bridge.open_journal()
+        try:
+            require_idle_direct_writer_journal_fd(descriptor)
+        finally:
+            os.close(descriptor)
+
+    def _open_cycle_lock_and_journal_uid(
+        self, *, unavailable_message: str
+    ) -> tuple[int, int]:
+        if self.journal_bridge is not None:
+            return self.journal_bridge.open_cycle_lock()
+        cycle_lock = self.journal.with_name("cycle.lock")
+        flags = os.O_RDWR
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            descriptor = os.open(cycle_lock, flags)
+            try:
+                if self.journal.is_symlink():
+                    raise UpdateRefused("direct validator cycle lock is invalid")
+                journal_metadata = self.journal.stat()
+                if (
+                    not stat.S_ISREG(journal_metadata.st_mode)
+                    or stat.S_IMODE(journal_metadata.st_mode) != 0o600
+                ):
+                    raise UpdateRefused("direct validator cycle lock is invalid")
+                return descriptor, journal_metadata.st_uid
+            except Exception:
+                os.close(descriptor)
+                raise
+        except UpdateRefused:
+            raise
+        except OSError as exc:
+            raise UpdateRefused(unavailable_message) from exc
 
     @staticmethod
     def _control_validator_service(
@@ -1128,6 +1240,12 @@ class SignedReleaseUpdater:
         self, *, validator_uid: int, validator_gid: int
     ) -> None:
         """Create the first idle journal and shared lock for the service owner."""
+
+        if self.journal_bridge is not None:
+            self.journal_bridge.prepare_bootstrap_journal()
+            # As on the direct path: an existing journal must be idle.
+            self._require_idle_journal()
+            return
 
         if (
             isinstance(validator_uid, bool)
@@ -1228,23 +1346,22 @@ class SignedReleaseUpdater:
             raise UpdateRefused("cycle lock wait is invalid")
         if not self.journal.is_absolute() or self.journal.name != "state.json":
             raise UpdateRefused("direct writer journal path is invalid")
-        cycle_lock = self.journal.with_name("cycle.lock")
-        flags = os.O_RDWR
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        try:
-            descriptor = os.open(cycle_lock, flags)
-            lock_metadata = os.fstat(descriptor)
-            journal_metadata = self.journal.stat()
-        except OSError as exc:
-            raise UpdateRefused(
+        descriptor, journal_uid = self._open_cycle_lock_and_journal_uid(
+            unavailable_message=(
                 "direct validator cycle lock is unavailable; start the direct service once"
-            ) from exc
+            )
+        )
         try:
+            try:
+                lock_metadata = os.fstat(descriptor)
+            except OSError as exc:
+                raise UpdateRefused(
+                    "direct validator cycle lock is unavailable; start the direct service once"
+                ) from exc
             if (
                 not stat.S_ISREG(lock_metadata.st_mode)
                 or stat.S_IMODE(lock_metadata.st_mode) != 0o600
-                or lock_metadata.st_uid != journal_metadata.st_uid
+                or lock_metadata.st_uid != journal_uid
             ):
                 raise UpdateRefused("direct validator cycle lock is invalid")
             deadline = time.monotonic() + float(wait_seconds)
@@ -1270,24 +1387,20 @@ class SignedReleaseUpdater:
 
         if not self.journal.is_absolute() or self.journal.name != "state.json":
             raise UpdateRefused("direct writer journal path is invalid")
-        cycle_lock = self.journal.with_name("cycle.lock")
-        flags = os.O_RDWR
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
+        descriptor, journal_uid = self._open_cycle_lock_and_journal_uid(
+            unavailable_message="direct validator cycle lock is unavailable"
+        )
         try:
-            descriptor = os.open(cycle_lock, flags)
-            lock_metadata = os.fstat(descriptor)
-            journal_metadata = self.journal.stat()
-        except OSError as exc:
-            raise UpdateRefused("direct validator cycle lock is unavailable") from exc
-        try:
+            try:
+                lock_metadata = os.fstat(descriptor)
+            except OSError as exc:
+                raise UpdateRefused(
+                    "direct validator cycle lock is unavailable"
+                ) from exc
             if (
-                self.journal.is_symlink()
-                or not stat.S_ISREG(journal_metadata.st_mode)
-                or stat.S_IMODE(journal_metadata.st_mode) != 0o600
-                or not stat.S_ISREG(lock_metadata.st_mode)
+                not stat.S_ISREG(lock_metadata.st_mode)
                 or stat.S_IMODE(lock_metadata.st_mode) != 0o600
-                or lock_metadata.st_uid != journal_metadata.st_uid
+                or lock_metadata.st_uid != journal_uid
             ):
                 raise UpdateRefused("direct validator cycle lock is invalid")
             try:
@@ -1306,24 +1419,20 @@ class SignedReleaseUpdater:
 
         if not self.journal.is_absolute() or self.journal.name != "state.json":
             raise UpdateRefused("direct writer journal path is invalid")
-        cycle_lock = self.journal.with_name("cycle.lock")
-        flags = os.O_RDWR
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
+        descriptor, journal_uid = self._open_cycle_lock_and_journal_uid(
+            unavailable_message="direct validator cycle lock is unavailable"
+        )
         try:
-            descriptor = os.open(cycle_lock, flags)
-            lock_metadata = os.fstat(descriptor)
-            journal_metadata = self.journal.stat()
-        except OSError as exc:
-            raise UpdateRefused("direct validator cycle lock is unavailable") from exc
-        try:
+            try:
+                lock_metadata = os.fstat(descriptor)
+            except OSError as exc:
+                raise UpdateRefused(
+                    "direct validator cycle lock is unavailable"
+                ) from exc
             if (
-                self.journal.is_symlink()
-                or not stat.S_ISREG(journal_metadata.st_mode)
-                or stat.S_IMODE(journal_metadata.st_mode) != 0o600
-                or not stat.S_ISREG(lock_metadata.st_mode)
+                not stat.S_ISREG(lock_metadata.st_mode)
                 or stat.S_IMODE(lock_metadata.st_mode) != 0o600
-                or lock_metadata.st_uid != journal_metadata.st_uid
+                or lock_metadata.st_uid != journal_uid
             ):
                 raise UpdateRefused("direct validator cycle lock is invalid")
             try:
@@ -1555,7 +1664,7 @@ class SignedReleaseUpdater:
                     return self._clear_pending(state), None
                 return state, pending
             with self._cycle_locked(wait_seconds=wait_seconds):
-                require_idle_direct_writer_journal(self.journal)
+                self._require_idle_journal()
                 if pending["stage"] == _PENDING_PREPARED:
                     return self._clear_pending(state), None
                 try:
@@ -1566,7 +1675,7 @@ class SignedReleaseUpdater:
         if current != pending["target_current"]:
             raise UpdateRefused("pending activation contradicts the current release")
         with self._cycle_locked(wait_seconds=wait_seconds):
-            require_idle_direct_writer_journal(self.journal)
+            self._require_idle_journal()
             if pending["stage"] == _PENDING_PREPARED:
                 previous = pending["previous_current"]
                 if previous is None:
@@ -1825,7 +1934,7 @@ class SignedReleaseUpdater:
 
         self._require_updater_lock_held_elsewhere()
         self._require_cycle_lock_held_elsewhere()
-        require_idle_direct_writer_journal(self.journal)
+        self._require_idle_journal()
         state = _read_update_state(self.state_root)
         selected = state.get("selected_channel")
         if selected not in {"canary", "stable"}:
@@ -1871,7 +1980,7 @@ class SignedReleaseUpdater:
             )
         self._require_updater_lock_held_elsewhere()
         self._require_cycle_lock_held_elsewhere()
-        require_idle_direct_writer_journal(self.journal)
+        self._require_idle_journal()
 
     def _has_restart_authorized_pending(self) -> bool:
         """Read the durable state that distinguishes a restart from writer work."""
@@ -2189,7 +2298,7 @@ class SignedReleaseUpdater:
                             "pending activation remains unresolved while updates are paused"
                         )
                     return "PAUSED"
-                require_idle_direct_writer_journal(self.journal)
+                self._require_idle_journal()
                 if rescue_pending is not None:
                     # The crash-uncertain target might already have run. Once a
                     # higher release supersedes that pending activation, retain

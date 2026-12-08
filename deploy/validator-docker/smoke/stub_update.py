@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -48,6 +49,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     record = {
+        "uid": os.geteuid(),
         "reconcile_boot": options.reconcile_boot,
         "install_root": str(options.install_root),
         "state_root": str(options.state_root),

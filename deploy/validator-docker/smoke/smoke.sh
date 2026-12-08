@@ -182,6 +182,38 @@ docker run --name "$name_prove" \
   "$IMAGE" /usr/local/lib/cathedral-container/prove_updater_roots.py
 echo "ok signed updater bootstrap, update, and reconcile used volume roots"
 
+# Real signed update through the image's PID1 with the updater as its own
+# user: first install, a new version applied and the validator restarted on
+# it, boot reconcile; then the same volume made root-owned (as an older image
+# leaves it) and started again with a further update.
+iso_volume="$WORK/isolated-update"
+mkdir -p "$iso_volume"
+as_root chown root:root "$iso_volume"
+for phase in first upgrade; do
+  name_iso="cathedral-smoke-isolated-update-$phase"
+  NAMES+=("$name_iso")
+  if ! docker run --name "$name_iso" \
+    --network none \
+    --read-only --tmpfs /tmp --tmpfs /run --tmpfs /etc/cathedral-validator \
+    --security-opt no-new-privileges \
+    --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add SETPCAP \
+    --cap-add CHOWN --cap-add FOWNER --cap-add DAC_OVERRIDE --cap-add DAC_READ_SEARCH \
+    -v "$iso_volume:/var/lib/cathedral" \
+    -v "$HOTKEY:/run/secrets/hotkey:ro" \
+    -v "$POLICY:/etc/cathedral/snp-policy.json:ro" \
+    -v "$SMOKE_DIR/prove_isolated_update.py:/usr/local/lib/cathedral-container/prove_isolated_update.py:ro" \
+    -v "$SMOKE_DIR/probe_update_child.py:/usr/local/lib/cathedral-container/probe_update_child.py:ro" \
+    -e "CATHEDRAL_VALIDATOR_EXPECTED_HOTKEY=$EXPECTED" \
+    --entrypoint /usr/local/lib/cathedral-validator-updater/bin/python3.12 \
+    "$IMAGE" /usr/local/lib/cathedral-container/prove_isolated_update.py \
+    --phase "$phase"; then
+    echo "isolated update probe failed in phase $phase" >&2
+    exit 1
+  fi
+  docker logs "$name_iso" 2>&1 | grep -F -q "CATHEDRAL_VALIDATOR_SMOKE_ISOLATED_UPDATE_OK phase=$phase"
+done
+echo "ok real update ran as cathedral-updater, validator restarted on the new version"
+
 # Happy path: reconcile, exec, uid split, SIGTERM.
 volume="$WORK/state"
 seed_volume "$volume"
@@ -202,6 +234,16 @@ if [ "$mode_uid" != "400 910" ]; then
 fi
 docker exec -u cathedral-validator "$name" \
   cat /run/cathedral-validator-wallet/validator/hotkeys/default >/dev/null
+if docker exec -u cathedral-updater "$name" \
+  cat /run/cathedral-validator-wallet/validator/hotkeys/default >/dev/null 2>&1; then
+  echo "cathedral-updater must not read the validator hotkey copy" >&2
+  exit 1
+fi
+if docker exec -u cathedral-updater "$name" \
+  cat /run/secrets/hotkey >/dev/null 2>&1; then
+  echo "cathedral-updater must not read /run/secrets/hotkey" >&2
+  exit 1
+fi
 if docker exec "$name" /usr/bin/setpriv \
   --inh-caps=-dac_override,-dac_read_search \
   --ambient-caps=-dac_override,-dac_read_search \
@@ -213,6 +255,13 @@ if docker exec "$name" /usr/bin/setpriv \
 fi
 
 record="$(docker exec "$name" cat /var/lib/cathedral/update/smoke-updater.json)"
+printf '%s\n' "$record" | grep -F -q '"uid":911'
+# The seeded volume was root-owned, as an older image leaves it.
+owners="$(docker exec "$name" stat -c '%u' /var/lib/cathedral/releases /var/lib/cathedral/update /var/lib/cathedral/update/state.json | tr '\n' ' ')"
+if [ "$owners" != "911 911 911 " ]; then
+  echo "release and state trees should move to cathedral-updater, got $owners" >&2
+  exit 1
+fi
 printf '%s\n' "$record" | grep -F -q '"install_root":"/var/lib/cathedral/releases"'
 printf '%s\n' "$record" | grep -F -q '"state_root":"/var/lib/cathedral/update"'
 printf '%s\n' "$record" | grep -F -q '"reconcile_boot":true'
