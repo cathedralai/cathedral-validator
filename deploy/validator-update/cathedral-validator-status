@@ -224,9 +224,7 @@ def _json_state(
 ) -> dict[str, Any]:
     try:
         value = json.loads(
-            _read_controlled_file(
-                path, maximum=maximum, owners=owners
-            ).decode("ascii"),
+            _read_controlled_file(path, maximum=maximum, owners=owners).decode("ascii"),
             object_pairs_hook=_strict_object,
         )
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:

@@ -14,21 +14,318 @@ from __future__ import annotations
 
 import argparse
 import array
+from contextlib import contextmanager
+import fcntl
+import inspect
+import json
 import os
 import pwd
 import socket
+import stat
 import sys
+import time
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Iterator, Sequence
 
+from cathedral_thin.independent_runtime import updater as _updater_module
 from cathedral_thin.independent_runtime.updater import (
     SYSTEMCTL,
     VALIDATOR_SERVICE,
     SignedReleaseUpdater,
     UpdateRefused,
-    load_expected_hotkey_identity_fd,
+    direct_writer_journal_path,
     load_pinned_public_key,
 )
+
+
+def _load_expected_hotkey_identity_fd(
+    descriptor: int,
+    *,
+    expected_uid: int = 0,
+) -> str:
+    """Load one root-controlled public validator identity from an open FD.
+
+    Uses the signed updater module's helper when present and falls back locally
+    when the image still carries an older published signed bootstrap bundle.
+    """
+    helper = getattr(_updater_module, "load_expected_hotkey_identity_fd", None)
+    if helper is not None:
+        return str(helper(descriptor, expected_uid=expected_uid))
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != expected_uid
+            or stat.S_IMODE(metadata.st_mode) & 0o077
+            or not 1 <= metadata.st_size <= 4096
+        ):
+            raise UpdateRefused("validator identity file is not root-controlled")
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        raw = os.read(descriptor, 4097)
+    except OSError as exc:
+        raise UpdateRefused("validator identity file is unavailable") from exc
+    if not 1 <= len(raw) <= 4096:
+        raise UpdateRefused("validator identity file is not root-controlled")
+    try:
+        lines = raw.decode("ascii").splitlines()
+    except UnicodeDecodeError as exc:
+        raise UpdateRefused("validator identity file is not ASCII") from exc
+    assignments = [line for line in lines if line and not line.startswith("#")]
+    prefix = "CATHEDRAL_VALIDATOR_EXPECTED_HOTKEY="
+    if (
+        len(assignments) != 1
+        or not assignments[0].startswith(prefix)
+        or assignments[0].count("=") != 1
+    ):
+        raise UpdateRefused("validator identity file has unexpected fields")
+    expected_hotkey = assignments[0][len(prefix) :]
+    direct_writer_journal_path(expected_hotkey)
+    return expected_hotkey
+
+
+def _require_idle_direct_writer_journal_fd(descriptor: int) -> None:
+    """Validate an open read-only descriptor to the direct writer journal."""
+    helper = getattr(_updater_module, "require_idle_direct_writer_journal_fd", None)
+    if helper is not None:
+        helper(descriptor)
+        return
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+            or metadata.st_size > 1_048_576
+        ):
+            raise UpdateRefused("direct writer journal is invalid")
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        chunks: list[bytes] = []
+        remaining = 1_048_577
+        while remaining > 0:
+            chunk = os.read(descriptor, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError as exc:
+        raise UpdateRefused("direct writer journal is unavailable") from exc
+    if len(raw) > 1_048_576:
+        raise UpdateRefused("direct writer journal is invalid")
+    strict_json = getattr(_updater_module, "_strict_json", None)
+    if strict_json is not None:
+        state = strict_json(raw, label="direct writer journal")
+    else:
+        try:
+            state = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise UpdateRefused("direct writer journal is not valid JSON") from exc
+        if not isinstance(state, dict):
+            raise UpdateRefused("direct writer journal is not a JSON object")
+    if (
+        set(state) != {"schema", "pending", "last_attempt"}
+        or state.get("schema") != "cathedral_direct_validator_state_v1"
+    ):
+        raise UpdateRefused("direct writer journal contradicts the supported schema")
+    if state["pending"] is not None:
+        raise UpdateRefused(
+            "direct writer journal has an unresolved or ambiguous submission"
+        )
+    if state["last_attempt"] is not None and not isinstance(
+        state["last_attempt"], dict
+    ):
+        raise UpdateRefused("direct writer journal contradicts the supported schema")
+    if (
+        state["last_attempt"] is not None
+        and state["last_attempt"].get("status") == "REVEAL_NOT_APPLIED"
+    ):
+        raise UpdateRefused(
+            "direct writer journal is stopped on a timelocked commit the chain "
+            "consumed without applying it (REVEAL_NOT_APPLIED); clear it with "
+            "cathedral-validator record-failed-write"
+        )
+
+
+def _nested_authorization_lost_cls() -> type[UpdateRefused]:
+    cls = getattr(_updater_module, "_NestedAuthorizationLost", None)
+    if isinstance(cls, type) and issubclass(cls, UpdateRefused):
+        return cls
+    return UpdateRefused
+
+
+class _LegacyJournalBridgeMixin:
+    """Bridge journal/cycle-lock FD transfers onto a pre-bridge signed updater."""
+
+    journal: Path
+
+    def __init__(
+        self,
+        *,
+        journal_bridge: Any,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._journal_bridge = journal_bridge
+
+    def _prepare_bootstrap_journal(
+        self, *, validator_uid: int, validator_gid: int
+    ) -> None:
+        del validator_uid, validator_gid
+        self._journal_bridge.prepare_bootstrap_journal()
+        descriptor = self._journal_bridge.open_journal()
+        try:
+            _require_idle_direct_writer_journal_fd(descriptor)
+        finally:
+            os.close(descriptor)
+
+    @contextmanager
+    def _cycle_locked(self, *, wait_seconds: float) -> Iterator[None]:
+        if (
+            isinstance(wait_seconds, bool)
+            or not isinstance(wait_seconds, (int, float))
+            or not 0 <= float(wait_seconds) <= 3600
+        ):
+            raise UpdateRefused("cycle lock wait is invalid")
+        if not self.journal.is_absolute() or self.journal.name != "state.json":
+            raise UpdateRefused("direct writer journal path is invalid")
+        descriptor, journal_uid = self._journal_bridge.open_cycle_lock()
+        try:
+            try:
+                lock_metadata = os.fstat(descriptor)
+            except OSError as exc:
+                raise UpdateRefused(
+                    "direct validator cycle lock is unavailable; start the direct service once"
+                ) from exc
+            if (
+                not stat.S_ISREG(lock_metadata.st_mode)
+                or stat.S_IMODE(lock_metadata.st_mode) != 0o600
+                or lock_metadata.st_uid != journal_uid
+            ):
+                raise UpdateRefused("direct validator cycle lock is invalid")
+            deadline = time.monotonic() + float(wait_seconds)
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as exc:
+                    if time.monotonic() >= deadline:
+                        raise UpdateRefused(
+                            "direct validator did not finish its cycle before timeout"
+                        ) from exc
+                    time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+            yield
+        finally:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            finally:
+                os.close(descriptor)
+
+    def _require_cycle_lock_held_elsewhere(self) -> None:
+        if not self.journal.is_absolute() or self.journal.name != "state.json":
+            raise UpdateRefused("direct writer journal path is invalid")
+        descriptor, journal_uid = self._journal_bridge.open_cycle_lock()
+        try:
+            try:
+                lock_metadata = os.fstat(descriptor)
+            except OSError as exc:
+                raise UpdateRefused(
+                    "direct validator cycle lock is unavailable"
+                ) from exc
+            if (
+                not stat.S_ISREG(lock_metadata.st_mode)
+                or stat.S_IMODE(lock_metadata.st_mode) != 0o600
+                or lock_metadata.st_uid != journal_uid
+            ):
+                raise UpdateRefused("direct validator cycle lock is invalid")
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            raise _nested_authorization_lost_cls()(
+                "locked updater does not hold the direct validator cycle lock"
+            )
+        finally:
+            os.close(descriptor)
+
+    def _cycle_lock_is_held_elsewhere(self) -> bool:
+        if not self.journal.is_absolute() or self.journal.name != "state.json":
+            raise UpdateRefused("direct writer journal path is invalid")
+        descriptor, journal_uid = self._journal_bridge.open_cycle_lock()
+        try:
+            try:
+                lock_metadata = os.fstat(descriptor)
+            except OSError as exc:
+                raise UpdateRefused(
+                    "direct validator cycle lock is unavailable"
+                ) from exc
+            if (
+                not stat.S_ISREG(lock_metadata.st_mode)
+                or stat.S_IMODE(lock_metadata.st_mode) != 0o600
+                or lock_metadata.st_uid != journal_uid
+            ):
+                raise UpdateRefused("direct validator cycle lock is invalid")
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            return False
+        finally:
+            os.close(descriptor)
+
+
+@contextmanager
+def _bridged_updater_session(
+    *,
+    install_root: Path,
+    state_root: Path,
+    expected_hotkey: str,
+    expected_uid: int,
+    service_restarter: Any,
+    journal_bridge: Any,
+) -> Iterator[SignedReleaseUpdater]:
+    """Build a bridged SignedReleaseUpdater, supporting both new and pre-bridge bundles."""
+    updater_cls = _updater_module.SignedReleaseUpdater
+    init_params = inspect.signature(updater_cls.__init__).parameters
+    if "journal_bridge" in init_params:
+        yield updater_cls(
+            install_root=install_root,
+            state_root=state_root,
+            expected_hotkey=expected_hotkey,
+            expected_uid=expected_uid,
+            service_restarter=service_restarter,
+            journal_bridge=journal_bridge,
+        )
+        return
+
+    class _LegacyBridgedUpdater(_LegacyJournalBridgeMixin, updater_cls):  # type: ignore[valid-type, misc]
+        pass
+
+    updater = _LegacyBridgedUpdater(
+        install_root=install_root,
+        state_root=state_root,
+        expected_hotkey=expected_hotkey,
+        expected_uid=expected_uid,
+        service_restarter=service_restarter,
+        journal_bridge=journal_bridge,
+    )
+    original_require = _updater_module.require_idle_direct_writer_journal
+
+    def _bridged_require_idle(path: Path) -> None:
+        if path != updater.journal:
+            original_require(path)
+            return
+        descriptor = journal_bridge.open_journal()
+        try:
+            _require_idle_direct_writer_journal_fd(descriptor)
+        finally:
+            os.close(descriptor)
+
+    _updater_module.require_idle_direct_writer_journal = _bridged_require_idle
+    try:
+        yield updater
+    finally:
+        _updater_module.require_idle_direct_writer_journal = original_require
 
 
 def _fixed_action(command: Sequence[str]) -> str:
@@ -185,85 +482,85 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         identity_fd = bridge.open_identity()
         try:
-            expected_hotkey = load_expected_hotkey_identity_fd(
+            expected_hotkey = _load_expected_hotkey_identity_fd(
                 identity_fd, expected_uid=0
             )
         finally:
             os.close(identity_fd)
-        updater = SignedReleaseUpdater(
+        with _bridged_updater_session(
             install_root=options.install_root,
             state_root=options.state_root,
             expected_hotkey=expected_hotkey,
             expected_uid=updater_uid,
             service_restarter=_socket_restarter(options.container_service_control),
             journal_bridge=bridge,
-        )
-        if options.reconcile_boot:
+        ) as updater:
+            if options.reconcile_boot:
+                if any(
+                    value is not None
+                    for value in (
+                        options.channel,
+                        options.metadata_url,
+                        options.public_key,
+                        options.minimum_sequence,
+                        options.first_install_metadata_sha256,
+                    )
+                ):
+                    raise UpdateRefused(
+                        "boot reconciliation does not accept a caller-selected channel"
+                    )
+                status = updater.reconcile_boot()
+                print(f"CATHEDRAL_VALIDATOR_UPDATE_{status}")
+                return 0
             if any(
-                value is not None
+                value is None
                 for value in (
                     options.channel,
                     options.metadata_url,
                     options.public_key,
                     options.minimum_sequence,
-                    options.first_install_metadata_sha256,
                 )
             ):
                 raise UpdateRefused(
-                    "boot reconciliation does not accept a caller-selected channel"
+                    "release update requires channel, metadata URL, public key, "
+                    "and minimum sequence"
                 )
-            status = updater.reconcile_boot()
-            print(f"CATHEDRAL_VALIDATOR_UPDATE_{status}")
-            return 0
-        if any(
-            value is None
-            for value in (
-                options.channel,
-                options.metadata_url,
-                options.public_key,
-                options.minimum_sequence,
-            )
-        ):
-            raise UpdateRefused(
-                "release update requires channel, metadata URL, public key, "
-                "and minimum sequence"
-            )
-        # Keep the pinned release public key root-owned (uid 0) so the updater
-        # cannot modify its own trust anchor.
-        key = load_pinned_public_key(options.public_key, expected_uid=0)
-        arguments = {
-            "metadata_url": options.metadata_url,
-            "channel": options.channel,
-            "public_key": key,
-            "pause_file": options.pause_file
-            or Path("/etc/cathedral-validator/update.pause"),
-            "minimum_sequence": options.minimum_sequence,
-        }
-        if options.bootstrap_first_install:
-            if options.first_install_metadata_sha256 is None:
-                raise UpdateRefused(
-                    "first-install bootstrap requires the exact stable metadata "
-                    "digest bound by the signed bootstrap"
+            # Keep the pinned release public key root-owned (uid 0) so the updater
+            # cannot modify its own trust anchor.
+            key = load_pinned_public_key(options.public_key, expected_uid=0)
+            arguments = {
+                "metadata_url": options.metadata_url,
+                "channel": options.channel,
+                "public_key": key,
+                "pause_file": options.pause_file
+                or Path("/etc/cathedral-validator/update.pause"),
+                "minimum_sequence": options.minimum_sequence,
+            }
+            if options.bootstrap_first_install:
+                if options.first_install_metadata_sha256 is None:
+                    raise UpdateRefused(
+                        "first-install bootstrap requires the exact stable metadata "
+                        "digest bound by the signed bootstrap"
+                    )
+                try:
+                    validator = pwd.getpwnam("cathedral-validator")
+                except KeyError as exc:
+                    raise UpdateRefused(
+                        "cathedral-validator service account does not exist"
+                    ) from exc
+                status = updater.bootstrap(
+                    **arguments,
+                    validator_uid=validator.pw_uid,
+                    validator_gid=validator.pw_gid,
+                    first_install_metadata_sha256=options.first_install_metadata_sha256,
                 )
-            try:
-                validator = pwd.getpwnam("cathedral-validator")
-            except KeyError as exc:
-                raise UpdateRefused(
-                    "cathedral-validator service account does not exist"
-                ) from exc
-            status = updater.bootstrap(
-                **arguments,
-                validator_uid=validator.pw_uid,
-                validator_gid=validator.pw_gid,
-                first_install_metadata_sha256=options.first_install_metadata_sha256,
-            )
-        else:
-            if options.first_install_metadata_sha256 is not None:
-                raise UpdateRefused(
-                    "the first-install metadata digest applies only to "
-                    "--bootstrap-first-install"
-                )
-            status = updater.update(**arguments)
+            else:
+                if options.first_install_metadata_sha256 is not None:
+                    raise UpdateRefused(
+                        "the first-install metadata digest applies only to "
+                        "--bootstrap-first-install"
+                    )
+                status = updater.update(**arguments)
     except UpdateRefused as exc:
         print(f"CATHEDRAL_VALIDATOR_UPDATE_REFUSED: {exc}", file=sys.stderr)
         return 2

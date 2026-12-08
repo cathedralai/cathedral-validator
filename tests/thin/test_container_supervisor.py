@@ -1024,3 +1024,111 @@ def test_bridge_bootstrap_refuses_an_existing_journal_that_is_not_idle(
             validator_uid=os.geteuid(), validator_gid=os.getegid()
         )
     assert calls == ["prepare", "open"]
+
+
+def test_container_update_legacy_bootstrap_bundle_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """container_update works against a pre-bridge signed updater (e.g. s6 bundle)."""
+    hotkey = "5LegacyBridgeTestHotkey"
+
+    identity_file = tmp_path / "identity.env"
+    identity_file.write_text(
+        f"CATHEDRAL_VALIDATOR_EXPECTED_HOTKEY={hotkey}\n", encoding="ascii"
+    )
+    os.chmod(identity_file, 0o600)
+
+    journal_dir = tmp_path / "validator-journal"
+    journal_dir.mkdir(mode=0o700)
+    journal_file = journal_dir / "state.json"
+    journal_file.write_text(
+        json.dumps(
+            {
+                "schema": "cathedral_direct_validator_state_v1",
+                "pending": None,
+                "last_attempt": None,
+            }
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    os.chmod(journal_file, 0o600)
+    cycle_lock = journal_dir / "cycle.lock"
+    cycle_lock.write_bytes(b"")
+    os.chmod(cycle_lock, 0o600)
+
+    monkeypatch.delattr(updater_module, "load_expected_hotkey_identity_fd")
+    monkeypatch.delattr(updater_module, "require_idle_direct_writer_journal_fd")
+
+    fd = os.open(identity_file, os.O_RDONLY)
+    try:
+        loaded = container_update._load_expected_hotkey_identity_fd(
+            fd, expected_uid=os.geteuid()
+        )
+    finally:
+        os.close(fd)
+    assert loaded == hotkey
+
+    class PreBridgeSignedReleaseUpdater(SignedReleaseUpdater):
+        def __init__(
+            self,
+            *,
+            install_root: Path,
+            state_root: Path,
+            expected_hotkey: str,
+            expected_uid: int = 0,
+            service_restarter=None,
+        ) -> None:
+            super().__init__(
+                install_root=install_root,
+                state_root=state_root,
+                expected_hotkey=expected_hotkey,
+                journal_scope_root=tmp_path / "unreadable-scope",
+                expected_uid=expected_uid,
+                service_restarter=service_restarter,
+            )
+
+    monkeypatch.setattr(
+        updater_module, "SignedReleaseUpdater", PreBridgeSignedReleaseUpdater
+    )
+
+    bridge_calls: list[str] = []
+
+    class FakeBridge:
+        def prepare_bootstrap_journal(self) -> None:
+            bridge_calls.append("prepare")
+
+        def open_journal(self) -> int:
+            bridge_calls.append("open_journal")
+            return os.open(journal_file, os.O_RDONLY)
+
+        def open_cycle_lock(self) -> tuple[int, int]:
+            bridge_calls.append("open_cycle_lock")
+            return os.open(cycle_lock, os.O_RDWR), os.geteuid()
+
+    with container_update._bridged_updater_session(
+        install_root=tmp_path / "releases",
+        state_root=tmp_path / "update",
+        expected_hotkey=hotkey,
+        expected_uid=os.geteuid(),
+        service_restarter=None,
+        journal_bridge=FakeBridge(),
+    ) as bridged:
+        bridged._prepare_bootstrap_journal(
+            validator_uid=os.geteuid(), validator_gid=os.getegid()
+        )
+        with bridged._cycle_locked(wait_seconds=1.0):
+            updater_module.require_idle_direct_writer_journal(bridged.journal)
+            assert bridged._cycle_lock_is_held_elsewhere() is True
+            bridged._require_cycle_lock_held_elsewhere()
+        assert bridged._cycle_lock_is_held_elsewhere() is False
+
+    assert bridge_calls == [
+        "prepare",
+        "open_journal",
+        "open_cycle_lock",
+        "open_journal",
+        "open_cycle_lock",
+        "open_cycle_lock",
+        "open_cycle_lock",
+    ]
