@@ -602,13 +602,7 @@ def require_idle_direct_writer_journal(path: Path) -> None:
     _validate_idle_direct_writer_journal_bytes(raw)
 
 
-def direct_writer_journal_path(
-    expected_hotkey: object,
-    *,
-    scope_root: Path = DEFAULT_DIRECT_JOURNAL_SCOPE_ROOT,
-) -> Path:
-    """Derive the only writer journal accepted for one public hotkey identity."""
-
+def _validate_expected_hotkey(expected_hotkey: object) -> str:
     if (
         not isinstance(expected_hotkey, str)
         or not 1 <= len(expected_hotkey) <= 64
@@ -616,13 +610,24 @@ def direct_writer_journal_path(
         or not expected_hotkey.isalnum()
     ):
         raise UpdateRefused("expected validator hotkey is not path-safe")
+    return expected_hotkey
+
+
+def direct_writer_journal_path(
+    expected_hotkey: object,
+    *,
+    scope_root: Path = DEFAULT_DIRECT_JOURNAL_SCOPE_ROOT,
+) -> Path:
+    """Derive the only writer journal accepted for one public hotkey identity."""
+
+    validated = _validate_expected_hotkey(expected_hotkey)
     if (
         not scope_root.is_absolute()
         or ".." in scope_root.parts
         or scope_root.is_symlink()
     ):
         raise UpdateRefused("direct writer journal scope is invalid")
-    return scope_root / expected_hotkey / "state.json"
+    return scope_root / validated / "state.json"
 
 
 def _parse_expected_hotkey_identity(raw: bytes) -> str:
@@ -641,8 +646,7 @@ def _parse_expected_hotkey_identity(raw: bytes) -> str:
     ):
         raise UpdateRefused("validator identity file has unexpected fields")
     expected_hotkey = assignments[0][len(prefix) :]
-    direct_writer_journal_path(expected_hotkey)
-    return expected_hotkey
+    return _validate_expected_hotkey(expected_hotkey)
 
 
 def load_expected_hotkey_identity_fd(
@@ -1108,10 +1112,16 @@ class SignedReleaseUpdater:
         self.install_root = install_root
         self.state_root = state_root
         self.expected_hotkey = expected_hotkey
-        self.journal = direct_writer_journal_path(
-            expected_hotkey,
-            scope_root=journal_scope_root,
-        )
+        if journal_bridge is not None:
+            validated = _validate_expected_hotkey(expected_hotkey)
+            if not journal_scope_root.is_absolute() or ".." in journal_scope_root.parts:
+                raise UpdateRefused("direct writer journal scope is invalid")
+            self.journal = journal_scope_root / validated / "state.json"
+        else:
+            self.journal = direct_writer_journal_path(
+                expected_hotkey,
+                scope_root=journal_scope_root,
+            )
         self.expected_uid = expected_uid
         self.fetcher = fetcher
         self.service_restarter = service_restarter

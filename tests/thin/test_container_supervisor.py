@@ -1076,6 +1076,7 @@ def test_container_update_legacy_bootstrap_bundle_fallback(
             install_root: Path,
             state_root: Path,
             expected_hotkey: str,
+            journal_scope_root: Path = tmp_path / "unreadable-home" / "scope",
             expected_uid: int = 0,
             service_restarter=None,
         ) -> None:
@@ -1083,52 +1084,73 @@ def test_container_update_legacy_bootstrap_bundle_fallback(
                 install_root=install_root,
                 state_root=state_root,
                 expected_hotkey=expected_hotkey,
-                journal_scope_root=tmp_path / "unreadable-scope",
+                journal_scope_root=journal_scope_root,
                 expected_uid=expected_uid,
                 service_restarter=service_restarter,
             )
 
+    unreadable_home = tmp_path / "unreadable-home"
+    unreadable_home.mkdir(mode=0o000)
     monkeypatch.setattr(
-        updater_module, "SignedReleaseUpdater", PreBridgeSignedReleaseUpdater
+        updater_module,
+        "DEFAULT_DIRECT_JOURNAL_SCOPE_ROOT",
+        unreadable_home / "scope",
     )
-
-    bridge_calls: list[str] = []
-
-    class FakeBridge:
-        def prepare_bootstrap_journal(self) -> None:
-            bridge_calls.append("prepare")
-
-        def open_journal(self) -> int:
-            bridge_calls.append("open_journal")
-            return os.open(journal_file, os.O_RDONLY)
-
-        def open_cycle_lock(self) -> tuple[int, int]:
-            bridge_calls.append("open_cycle_lock")
-            return os.open(cycle_lock, os.O_RDWR), os.geteuid()
-
-    with container_update._bridged_updater_session(
-        install_root=tmp_path / "releases",
-        state_root=tmp_path / "update",
-        expected_hotkey=hotkey,
-        expected_uid=os.geteuid(),
-        service_restarter=None,
-        journal_bridge=FakeBridge(),
-    ) as bridged:
-        bridged._prepare_bootstrap_journal(
-            validator_uid=os.geteuid(), validator_gid=os.getegid()
+    try:
+        # New bridged updater never lstats the validator's private home either.
+        direct_bridged = SignedReleaseUpdater(
+            install_root=tmp_path / "releases",
+            state_root=tmp_path / "update",
+            expected_hotkey=hotkey,
+            journal_scope_root=unreadable_home / "scope",
+            expected_uid=os.geteuid(),
+            journal_bridge=object(),
         )
-        with bridged._cycle_locked(wait_seconds=1.0):
-            updater_module.require_idle_direct_writer_journal(bridged.journal)
-            assert bridged._cycle_lock_is_held_elsewhere() is True
-            bridged._require_cycle_lock_held_elsewhere()
-        assert bridged._cycle_lock_is_held_elsewhere() is False
+        assert direct_bridged.journal.name == "state.json"
 
-    assert bridge_calls == [
-        "prepare",
-        "open_journal",
-        "open_cycle_lock",
-        "open_journal",
-        "open_cycle_lock",
-        "open_cycle_lock",
-        "open_cycle_lock",
-    ]
+        monkeypatch.setattr(
+            updater_module, "SignedReleaseUpdater", PreBridgeSignedReleaseUpdater
+        )
+
+        bridge_calls: list[str] = []
+
+        class FakeBridge:
+            def prepare_bootstrap_journal(self) -> None:
+                bridge_calls.append("prepare")
+
+            def open_journal(self) -> int:
+                bridge_calls.append("open_journal")
+                return os.open(journal_file, os.O_RDONLY)
+
+            def open_cycle_lock(self) -> tuple[int, int]:
+                bridge_calls.append("open_cycle_lock")
+                return os.open(cycle_lock, os.O_RDWR), os.geteuid()
+
+        with container_update._bridged_updater_session(
+            install_root=tmp_path / "releases",
+            state_root=tmp_path / "update",
+            expected_hotkey=hotkey,
+            expected_uid=os.geteuid(),
+            service_restarter=None,
+            journal_bridge=FakeBridge(),
+        ) as bridged:
+            bridged._prepare_bootstrap_journal(
+                validator_uid=os.geteuid(), validator_gid=os.getegid()
+            )
+            with bridged._cycle_locked(wait_seconds=1.0):
+                updater_module.require_idle_direct_writer_journal(bridged.journal)
+                assert bridged._cycle_lock_is_held_elsewhere() is True
+                bridged._require_cycle_lock_held_elsewhere()
+            assert bridged._cycle_lock_is_held_elsewhere() is False
+
+        assert bridge_calls == [
+            "prepare",
+            "open_journal",
+            "open_cycle_lock",
+            "open_journal",
+            "open_cycle_lock",
+            "open_cycle_lock",
+            "open_cycle_lock",
+        ]
+    finally:
+        os.chmod(unreadable_home, 0o700)

@@ -33,9 +33,19 @@ from cathedral_thin.independent_runtime.updater import (
     VALIDATOR_SERVICE,
     SignedReleaseUpdater,
     UpdateRefused,
-    direct_writer_journal_path,
     load_pinned_public_key,
 )
+
+
+def _validate_expected_hotkey(expected_hotkey: object) -> str:
+    if (
+        not isinstance(expected_hotkey, str)
+        or not 1 <= len(expected_hotkey) <= 64
+        or not expected_hotkey.isascii()
+        or not expected_hotkey.isalnum()
+    ):
+        raise UpdateRefused("expected validator hotkey is not path-safe")
+    return expected_hotkey
 
 
 def _load_expected_hotkey_identity_fd(
@@ -79,8 +89,7 @@ def _load_expected_hotkey_identity_fd(
     ):
         raise UpdateRefused("validator identity file has unexpected fields")
     expected_hotkey = assignments[0][len(prefix) :]
-    direct_writer_journal_path(expected_hotkey)
-    return expected_hotkey
+    return _validate_expected_hotkey(expected_hotkey)
 
 
 def _require_idle_direct_writer_journal_fd(descriptor: int) -> None:
@@ -301,14 +310,20 @@ def _bridged_updater_session(
     class _LegacyBridgedUpdater(_LegacyJournalBridgeMixin, updater_cls):  # type: ignore[valid-type, misc]
         pass
 
-    updater = _LegacyBridgedUpdater(
-        install_root=install_root,
-        state_root=state_root,
-        expected_hotkey=expected_hotkey,
-        expected_uid=expected_uid,
-        service_restarter=service_restarter,
-        journal_bridge=journal_bridge,
-    )
+    legacy_kwargs: dict[str, Any] = {
+        "install_root": install_root,
+        "state_root": state_root,
+        "expected_hotkey": expected_hotkey,
+        "expected_uid": expected_uid,
+        "service_restarter": service_restarter,
+        "journal_bridge": journal_bridge,
+    }
+    if "journal_scope_root" in init_params:
+        # In the container, /var/lib/cathedral-validator is 0700 uid 910, so
+        # cathedral-updater (uid 911) cannot lstat the default journal scope
+        # root. All journal and cycle-lock ops go over journal_bridge instead.
+        legacy_kwargs["journal_scope_root"] = state_root / ".bridged-journal"
+    updater = _LegacyBridgedUpdater(**legacy_kwargs)
     original_require = _updater_module.require_idle_direct_writer_journal
 
     def _bridged_require_idle(path: Path) -> None:
