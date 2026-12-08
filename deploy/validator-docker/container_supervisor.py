@@ -827,16 +827,50 @@ class Supervisor:
         self.update_due = next_update_due(now=self.now(), first=False)
         self._persist_state()
 
+    def _signal_validator(self, process: Any, sig: signal.Signals) -> None:
+        try:
+            process.send_signal(sig)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            # The container drops CAP_KILL; PID1 keeps CAP_SETUID/CAP_SETGID,
+            # so drop to cathedral-validator's own uid/gid to signal its child.
+            uid, gid = self.validator_uid_gid()
+            command = drop_validator_command(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, sys; os.kill(int(sys.argv[1]), int(sys.argv[2]))",
+                    str(process.pid),
+                    str(int(sig)),
+                ],
+                uid=uid,
+                gid=gid,
+            )
+            result = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            if result.returncode != 0 and process.poll() is None:
+                detail = result.stderr.strip() or f"exit {result.returncode}"
+                raise PermissionError(
+                    f"unable to signal validator pid {process.pid}: {detail}"
+                )
+
     def _stop_validator(self, *, grace_seconds: int) -> None:
         process = self.validator
         if process is None or process.poll() is not None:
             self.validator = None
             return
-        process.send_signal(signal.SIGTERM)
+        self._signal_validator(process, signal.SIGTERM)
         try:
             process.wait(timeout=grace_seconds)
         except subprocess.TimeoutExpired:
-            process.kill()
+            self._signal_validator(process, signal.SIGKILL)
             process.wait(timeout=30)
         self.validator = None
 

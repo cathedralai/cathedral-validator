@@ -1154,3 +1154,47 @@ def test_container_update_legacy_bootstrap_bundle_fallback(
         ]
     finally:
         os.chmod(unreadable_home, 0o700)
+
+
+def test_stop_validator_falls_back_to_validator_uid_without_cap_kill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PID1 signals the validator via setpriv when CAP_KILL is dropped."""
+    recorded: list[list[str]] = []
+
+    class _FakeValidator:
+        pid = 4242
+
+        def __init__(self) -> None:
+            self._alive = True
+
+        def poll(self) -> int | None:
+            return None if self._alive else 0
+
+        def send_signal(self, sig: int) -> None:
+            raise PermissionError(1, "Operation not permitted")
+
+        def wait(self, timeout: float | None = None) -> int:
+            self._alive = False
+            return 0
+
+    def _fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        recorded.append(list(command))
+        return SimpleNamespace(returncode=0, stderr="")
+
+    instance = supervisor.Supervisor(
+        expected_hotkey="5NoCapKill", interval_seconds="60"
+    )
+    instance.validator = _FakeValidator()
+    monkeypatch.setattr(instance, "validator_uid_gid", lambda: (910, 65534))
+    monkeypatch.setattr(supervisor.subprocess, "run", _fake_run)
+
+    instance._stop_validator(grace_seconds=5)
+
+    assert instance.validator is None
+    assert len(recorded) == 1
+    cmd = recorded[0]
+    assert "--reuid=910" in cmd
+    assert "--regid=65534" in cmd
+    assert "--bounding-set=-all" in cmd
+    assert cmd[-2:] == ["4242", str(int(supervisor.signal.SIGTERM))]
