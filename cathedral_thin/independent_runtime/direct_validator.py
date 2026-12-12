@@ -112,6 +112,7 @@ from .tdx_measurement import (
     TDX_MEASUREMENT_MODE_OVERRIDE_ENV,
     TDX_MEASUREMENT_MODE_OVERRIDES,
     TDX_MEASUREMENT_POLICY_ENV,
+    TDX_MEASUREMENT_REQUIRE_POLICY_ENV,
     TdxMeasurementPolicy,
     TdxMeasurementPolicyError,
     load_tdx_measurement_policy,
@@ -1906,7 +1907,23 @@ def _tdx_measurement_policy_from_environment() -> TdxMeasurementPolicy | None:
     """
 
     path = os.environ.get(TDX_MEASUREMENT_POLICY_ENV, "").strip()
+    raw_require = os.environ.get(TDX_MEASUREMENT_REQUIRE_POLICY_ENV, "")
+    norm_require = raw_require.strip().lower()
+    if norm_require in {"1", "true", "yes", "on"}:
+        require_policy = True
+    elif raw_require == "" or norm_require in {"0", "false", "no", "off"}:
+        require_policy = False
+    else:
+        raise SystemExit(
+            f"TDX measurement policy refused: invalid {TDX_MEASUREMENT_REQUIRE_POLICY_ENV}="
+            f"{raw_require!r}; expected one of 1/true/yes/on or 0/false/no/off"
+        )
     if not path:
+        if require_policy:
+            raise SystemExit(
+                f"TDX measurement policy refused: {TDX_MEASUREMENT_REQUIRE_POLICY_ENV} is set "
+                f"but {TDX_MEASUREMENT_POLICY_ENV} is unset or empty"
+            )
         env_file = tdx_measurement.TDX_MEASUREMENT_ENV_FILE
         if TDX_MEASUREMENT_POLICY_ENV not in os.environ and os.path.lexists(env_file):
             # The operator installed the env file, but the variable never
@@ -1935,9 +1952,10 @@ def _tdx_measurement_policy_from_environment() -> TdxMeasurementPolicy | None:
     policy_file_mode = policy.mode
     if mode_override:
         if mode_override not in TDX_MEASUREMENT_MODE_OVERRIDES:
+            allowed = ", ".join(repr(m) for m in TDX_MEASUREMENT_MODE_OVERRIDES)
             raise SystemExit(
                 f"TDX measurement policy override refused: "
-                f"{TDX_MEASUREMENT_MODE_OVERRIDE_ENV} must be 'shadow'"
+                f"{TDX_MEASUREMENT_MODE_OVERRIDE_ENV} must be one of {allowed}"
             )
         policy = dataclasses.replace(policy, mode=mode_override)
     source = read_policy_source(path, policy)
