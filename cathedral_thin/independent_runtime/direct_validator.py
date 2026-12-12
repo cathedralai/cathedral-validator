@@ -1911,7 +1911,7 @@ def _tdx_measurement_policy_from_environment() -> TdxMeasurementPolicy | None:
     norm_require = raw_require.strip().lower()
     if norm_require in {"1", "true", "yes", "on"}:
         require_policy = True
-    elif norm_require in {"", "0", "false", "no", "off"}:
+    elif raw_require == "" or norm_require in {"0", "false", "no", "off"}:
         require_policy = False
     else:
         raise SystemExit(
