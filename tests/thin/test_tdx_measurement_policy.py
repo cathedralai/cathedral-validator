@@ -1168,8 +1168,13 @@ def test_mode_override_enforce_switches_shadow_file_to_enforce(
     assert event["mode_override"] == "enforce"
     assert event["policy_file_mode"] == "shadow"
 
+    shadow_policy = tdx_measurement.load_tdx_measurement_policy(path)
+    _s_rows, shadow_plan, _s_res = _round(monkeypatch, shadow_policy)
+    assert shadow_plan.raw_scores == ((fd.BOB_AXON.uid, 2),)
+
     _rows, plan, _result = _round(monkeypatch, policy)
-    assert plan.raw_scores == ((fd.BOB_AXON.uid, 0),)
+    # Listed GOOD machine is admitted; unlisted machine is refused (2 -> 1).
+    assert plan.raw_scores == ((fd.BOB_AXON.uid, 1),)
 
 
 def test_require_policy_env_fails_closed_when_policy_unset(monkeypatch):
