@@ -1137,3 +1137,49 @@ def test_shipped_policy_switched_to_enforce_changes_weights(monkeypatch, tmp_pat
     assert plan.wire_uids != baseline.wire_uids or (
         plan.wire_weights != baseline.wire_weights
     )
+
+
+def test_mode_override_enforce_switches_shadow_file_to_enforce(
+    monkeypatch, tmp_path, capsys
+):
+    """Wave 4C (SEC-15): CATHEDRAL_TDX_MEASUREMENT_MODE_OVERRIDE=enforce flips
+    a shadow policy file into enforce without modifying the file, and unlisted
+    TDX measurements are refused."""
+
+    path = _write_policy(
+        tmp_path,
+        {
+            "schema": tdx_measurement.POLICY_SCHEMA,
+            "mode": "shadow",
+            "allowed_measurements": [GOOD],
+        },
+        name="shadow.json",
+    )
+    monkeypatch.setenv(TDX_MEASUREMENT_POLICY_ENV, str(path))
+    monkeypatch.setenv(tdx_measurement.TDX_MEASUREMENT_MODE_OVERRIDE_ENV, "enforce")
+    policy = direct_validator._tdx_measurement_policy_from_environment()
+    assert policy is not None
+    assert policy.mode == "enforce"
+    assert policy.enforced is True
+    assert policy.allowed_measurements == frozenset({GOOD})
+    event = json.loads(capsys.readouterr().out.strip())["tdx_measurement_policy"]
+    assert event["status"] == "LOADED"
+    assert event["mode"] == "enforce"
+    assert event["mode_override"] == "enforce"
+    assert event["policy_file_mode"] == "shadow"
+
+    _rows, plan, _result = _round(monkeypatch, policy)
+    assert plan.raw_scores == ((fd.BOB_AXON.uid, 0),)
+
+
+def test_require_policy_env_fails_closed_when_policy_unset(monkeypatch):
+    """Wave 4C (SEC-15): opt-in CATHEDRAL_TDX_MEASUREMENT_REQUIRE_POLICY=1
+    refuses startup if CATHEDRAL_TDX_MEASUREMENT_POLICY is unset or empty."""
+
+    monkeypatch.delenv(TDX_MEASUREMENT_POLICY_ENV, raising=False)
+    monkeypatch.setenv(tdx_measurement.TDX_MEASUREMENT_REQUIRE_POLICY_ENV, "1")
+    with pytest.raises(SystemExit, match="TDX measurement policy refused"):
+        direct_validator._tdx_measurement_policy_from_environment()
+
+    monkeypatch.setenv(tdx_measurement.TDX_MEASUREMENT_REQUIRE_POLICY_ENV, "0")
+    assert direct_validator._tdx_measurement_policy_from_environment() is None

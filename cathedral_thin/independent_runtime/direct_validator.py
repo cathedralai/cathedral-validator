@@ -112,6 +112,7 @@ from .tdx_measurement import (
     TDX_MEASUREMENT_MODE_OVERRIDE_ENV,
     TDX_MEASUREMENT_MODE_OVERRIDES,
     TDX_MEASUREMENT_POLICY_ENV,
+    TDX_MEASUREMENT_REQUIRE_POLICY_ENV,
     TdxMeasurementPolicy,
     TdxMeasurementPolicyError,
     load_tdx_measurement_policy,
@@ -1906,7 +1907,18 @@ def _tdx_measurement_policy_from_environment() -> TdxMeasurementPolicy | None:
     """
 
     path = os.environ.get(TDX_MEASUREMENT_POLICY_ENV, "").strip()
+    require_policy = os.environ.get(TDX_MEASUREMENT_REQUIRE_POLICY_ENV, "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
     if not path:
+        if require_policy:
+            raise SystemExit(
+                f"TDX measurement policy refused: {TDX_MEASUREMENT_REQUIRE_POLICY_ENV} is set "
+                f"but {TDX_MEASUREMENT_POLICY_ENV} is unset or empty"
+            )
         env_file = tdx_measurement.TDX_MEASUREMENT_ENV_FILE
         if TDX_MEASUREMENT_POLICY_ENV not in os.environ and os.path.lexists(env_file):
             # The operator installed the env file, but the variable never
@@ -1935,9 +1947,10 @@ def _tdx_measurement_policy_from_environment() -> TdxMeasurementPolicy | None:
     policy_file_mode = policy.mode
     if mode_override:
         if mode_override not in TDX_MEASUREMENT_MODE_OVERRIDES:
+            allowed = ", ".join(repr(m) for m in TDX_MEASUREMENT_MODE_OVERRIDES)
             raise SystemExit(
                 f"TDX measurement policy override refused: "
-                f"{TDX_MEASUREMENT_MODE_OVERRIDE_ENV} must be 'shadow'"
+                f"{TDX_MEASUREMENT_MODE_OVERRIDE_ENV} must be one of {allowed}"
             )
         policy = dataclasses.replace(policy, mode=mode_override)
     source = read_policy_source(path, policy)
