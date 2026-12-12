@@ -1907,14 +1907,17 @@ def _tdx_measurement_policy_from_environment() -> TdxMeasurementPolicy | None:
     """
 
     path = os.environ.get(TDX_MEASUREMENT_POLICY_ENV, "").strip()
-    require_policy = os.environ.get(
-        TDX_MEASUREMENT_REQUIRE_POLICY_ENV, ""
-    ).strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    raw_require = os.environ.get(TDX_MEASUREMENT_REQUIRE_POLICY_ENV, "")
+    norm_require = raw_require.strip().lower()
+    if norm_require in {"1", "true", "yes", "on"}:
+        require_policy = True
+    elif norm_require in {"", "0", "false", "no", "off"}:
+        require_policy = False
+    else:
+        raise SystemExit(
+            f"TDX measurement policy refused: invalid {TDX_MEASUREMENT_REQUIRE_POLICY_ENV}="
+            f"{raw_require!r}; expected one of 1/true/yes/on or 0/false/no/off"
+        )
     if not path:
         if require_policy:
             raise SystemExit(

@@ -1172,19 +1172,86 @@ def test_mode_override_enforce_switches_shadow_file_to_enforce(
     _s_rows, shadow_plan, _s_res = _round(monkeypatch, shadow_policy)
     assert shadow_plan.raw_scores == ((fd.BOB_AXON.uid, 2),)
 
-    _rows, plan, _result = _round(monkeypatch, policy)
-    # Listed GOOD machine is admitted; unlisted machine is refused (2 -> 1).
+    rows, plan, _result = _round(monkeypatch, policy)
+    # Listed GOOD machine is admitted; unlisted BAD machine is refused by identity (2 -> 1).
     assert plan.raw_scores == ((fd.BOB_AXON.uid, 1),)
+    listed = rows[FLEET[0]]
+    unlisted = rows[FLEET[1]]
+    assert (listed["measurement"], listed["measurement_allowed"], listed["verdict"]) == (
+        GOOD,
+        True,
+        QuoteVerdict.PASS.value,
+    )
+    assert plan.machine_ids_by_uid == ((fd.BOB_AXON.uid, (listed["machine_id"],)),)
+    assert (
+        unlisted["measurement"],
+        unlisted["measurement_allowed"],
+        unlisted["verdict"],
+    ) == (BAD, False, QuoteVerdict.FAIL.value)
+    assert unlisted["identity_error"] == "tdx_measurement_not_allowed"
+    assert "machine_id" not in unlisted
 
 
-def test_require_policy_env_fails_closed_when_policy_unset(monkeypatch):
+@pytest.mark.parametrize("policy_env_val", [None, "", "   \t\n"])
+def test_require_policy_env_fails_closed_for_absent_empty_whitespace(
+    monkeypatch, tmp_path, policy_env_val
+):
     """Wave 4C (SEC-15): opt-in CATHEDRAL_TDX_MEASUREMENT_REQUIRE_POLICY=1
-    refuses startup if CATHEDRAL_TDX_MEASUREMENT_POLICY is unset or empty."""
+    refuses startup when CATHEDRAL_TDX_MEASUREMENT_POLICY is absent, empty, or whitespace."""
 
-    monkeypatch.delenv(TDX_MEASUREMENT_POLICY_ENV, raising=False)
+    monkeypatch.setattr(
+        tdx_measurement, "TDX_MEASUREMENT_ENV_FILE", str(tmp_path / "missing.env")
+    )
+    if policy_env_val is None:
+        monkeypatch.delenv(TDX_MEASUREMENT_POLICY_ENV, raising=False)
+    else:
+        monkeypatch.setenv(TDX_MEASUREMENT_POLICY_ENV, policy_env_val)
     monkeypatch.setenv(tdx_measurement.TDX_MEASUREMENT_REQUIRE_POLICY_ENV, "1")
-    with pytest.raises(SystemExit, match="TDX measurement policy refused"):
+    with pytest.raises(
+        SystemExit,
+        match=(
+            "TDX measurement policy refused: "
+            "CATHEDRAL_TDX_MEASUREMENT_REQUIRE_POLICY is set but "
+            "CATHEDRAL_TDX_MEASUREMENT_POLICY is unset or empty"
+        ),
+    ):
         direct_validator._tdx_measurement_policy_from_environment()
 
-    monkeypatch.setenv(tdx_measurement.TDX_MEASUREMENT_REQUIRE_POLICY_ENV, "0")
+
+@pytest.mark.parametrize("require_val", [None, "", "0", "false", "no", "off"])
+def test_require_policy_env_default_off_and_explicit_false(
+    monkeypatch, tmp_path, require_val
+):
+    """Unset or explicit false REQUIRE_POLICY preserves default-OFF behavior."""
+
+    monkeypatch.setattr(
+        tdx_measurement, "TDX_MEASUREMENT_ENV_FILE", str(tmp_path / "missing.env")
+    )
+    monkeypatch.delenv(TDX_MEASUREMENT_POLICY_ENV, raising=False)
+    if require_val is None:
+        monkeypatch.delenv(tdx_measurement.TDX_MEASUREMENT_REQUIRE_POLICY_ENV, raising=False)
+    else:
+        monkeypatch.setenv(tdx_measurement.TDX_MEASUREMENT_REQUIRE_POLICY_ENV, require_val)
     assert direct_validator._tdx_measurement_policy_from_environment() is None
+
+
+@pytest.mark.parametrize("bad_val", ["ture", "2", "maybe", "enabled"])
+@pytest.mark.parametrize("policy_env_val", [None, ""])
+def test_require_policy_env_malformed_value_fails_closed(
+    monkeypatch, tmp_path, bad_val, policy_env_val
+):
+    """Malformed REQUIRE_POLICY values must fail closed instead of silently disabling the guard."""
+
+    monkeypatch.setattr(
+        tdx_measurement, "TDX_MEASUREMENT_ENV_FILE", str(tmp_path / "missing.env")
+    )
+    if policy_env_val is None:
+        monkeypatch.delenv(TDX_MEASUREMENT_POLICY_ENV, raising=False)
+    else:
+        monkeypatch.setenv(TDX_MEASUREMENT_POLICY_ENV, policy_env_val)
+    monkeypatch.setenv(tdx_measurement.TDX_MEASUREMENT_REQUIRE_POLICY_ENV, bad_val)
+    with pytest.raises(
+        SystemExit,
+        match="TDX measurement policy refused: invalid CATHEDRAL_TDX_MEASUREMENT_REQUIRE_POLICY=",
+    ):
+        direct_validator._tdx_measurement_policy_from_environment()
