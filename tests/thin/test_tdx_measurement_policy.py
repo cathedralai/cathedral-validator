@@ -1146,7 +1146,7 @@ def test_mode_override_enforce_switches_shadow_file_to_enforce(
     a shadow policy file into enforce without modifying the file, and unlisted
     TDX measurements are refused."""
 
-    path = _write_policy(
+    path = _policy_file(
         tmp_path,
         {
             "schema": tdx_measurement.POLICY_SCHEMA,
