@@ -1907,7 +1907,9 @@ def _tdx_measurement_policy_from_environment() -> TdxMeasurementPolicy | None:
     """
 
     path = os.environ.get(TDX_MEASUREMENT_POLICY_ENV, "").strip()
-    require_policy = os.environ.get(TDX_MEASUREMENT_REQUIRE_POLICY_ENV, "").strip().lower() in {
+    require_policy = os.environ.get(
+        TDX_MEASUREMENT_REQUIRE_POLICY_ENV, ""
+    ).strip().lower() in {
         "1",
         "true",
         "yes",
