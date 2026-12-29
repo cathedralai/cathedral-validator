@@ -14,9 +14,9 @@ Each cycle finds serving miners, verifies fresh Intel TDX or AMD SEV-SNP
 evidence and SAT work, and rejects duplicate hardware/endpoints/TLS keys. It
 then builds one weight vector with a fixed split:
 
-- about 10 percent to the distinct verified machines of owner-approved miner
+- about 30 percent to the distinct verified machines of owner-approved miner
   hotkeys (the compute lane);
-- about 10 percent to verified escape room breaks (the escape lane);
+- about 30 percent to verified escape room breaks (the escape lane);
 - the rest to the subnet owner hotkey, which the chain burns.
 
 A verified machine on a hotkey that is not on the approved list earns no

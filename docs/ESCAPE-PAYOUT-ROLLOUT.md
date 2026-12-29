@@ -10,11 +10,12 @@ default scores them. An operator can still opt out with
 verification and rollback.
 
 Since the gated split of 12 Nov 2026 ([Gated compute](GATED_COMPUTE.md)) the
-escape lane's share is fixed in the release at 10 percent of the vector. The
+escape lane's share is fixed in the release at 30 percent of the vector (10
+percent until 29 Dec 2026). The
 configured fraction is only the switch: any positive value turns the lane on
-and breakers then share the fixed 10 percent, whatever the value says. While
+and breakers then share the fixed 30 percent, whatever the value says. While
 the lane is off, or on with no verified break, or its feed is unreadable, that
-10 percent is burned. It never goes to miners.
+30 percent is burned. It never goes to miners.
 
 ## Environment
 
@@ -26,7 +27,7 @@ present, and is validated exactly as before:
 | Variable | Default (unset) | Notes |
 |---|---|---|
 | `CATHEDRAL_ESCAPE_RECEIPTS_SOURCE` | `https://api.polaris.computer/v1/escape/receipts/published` | `off` or an empty value turns the lane off. Otherwise an HTTPS URL of the control-plane receipt feed (no userinfo, query, or fragment) or an absolute path to a JSON file | File form is a JSON list, or `{"receipts": [...]}`. HTTPS is GET only and paged: the validator adds `limit=200`, `since` (start of the reward window less 5 minutes) and, after page 1, `cursor`, and follows `next_cursor` until it is null. A body that is a list, or has no `next_cursor`, is the whole feed (a server that does not page). Each page: 10s wall-clock (connect, reads, and parse), 4 MiB cap; all pages: 30s, capped by the cycle time left. At most 25 pages (under the feed's 30 a minute limit); if page 25 has `next_cursor`, the read fails rather than scoring an incomplete feed. The 10_000-receipt cap keeps the oldest, as before paging. Any failed page fails the whole read. No redirects. A file is one document: 4 MiB / 10_000 receipt caps. |
-| `CATHEDRAL_ESCAPE_WEIGHT_FRACTION` | `1/10` | Must be in `[0, 1/10]`. `0` (or an empty value) is off: the opt-out. Any positive value turns the lane on at the fixed 10 percent; an existing `0.05` keeps working. Values at or above `0.11` refuse to start. |
+| `CATHEDRAL_ESCAPE_WEIGHT_FRACTION` | `1/10` | Must be in `[0, 1/10]`. `0` (or an empty value) is off: the opt-out. Any positive value turns the lane on at the fixed 30 percent; an existing `0.05` keeps working. Values at or above `0.11` refuse to start. |
 | `CATHEDRAL_ESCAPE_REWARD_WINDOW_SECONDS` | `604800` (7 days) | Optional. Must be in `(0, 7776000]` (90 days). Measured from signed `planted_at`. |
 
 The validator verifies every receipt against the pinned contest signer set
@@ -105,9 +106,9 @@ testnet host at a testnet feed to rehearse a break.
 5. On the next cycle, `escape_receipts.status` must be `APPLIED`, `accepted`
    at least 1, and `units_by_uid` must name the breaker's UID. `refused`
    should not contain that breaker's hotkey.
-6. Read the published weights. The breaker UID's share must be 10 percent of
-   65535, floored (6553 if they are the only break). Approved miners with a
-   verified machine share another 6553, and the subnet owner UID holds the
+6. Read the published weights. The breaker UID's share must be 30 percent of
+   65535, floored (19660 if they are the only break). Approved miners with a
+   verified machine share another 19660, and the subnet owner UID holds the
    rest. Sum must be 65535.
 7. Confirm a recycled UID (hotkey changed between anchor and sign) refuses the
    write rather than paying the new holder. The cycle event names
@@ -139,7 +140,7 @@ values.
      share is burned. Treat this as a bug and roll back.
    In every case the compute lane is unchanged.
 2. `wire_uids` / `wire_weights` on the same line must sum to 65535. With one
-   breaker that UID is 6553.
+   breaker that UID is 19660.
 3. On chain, read this validator's weight row on netuid 94 and check the
    breaker UID against the cycle event.
 

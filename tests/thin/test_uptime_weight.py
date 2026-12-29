@@ -46,7 +46,10 @@ OTHER = "5AlwaysUp"
 # 13 Nov 2026 03:00 UTC: settled, so the latest judged window is 12 Nov.
 NOW = datetime(2026, 11, 13, 3, 0, tzinfo=UTC)
 DAY = timedelta(days=1)
-LANE = 6553
+LANE = base.LANE
+# Two equal miners: the lane halves, the extra unit (if any) to the first.
+HALF_ONE = base.LANE_HALF_FIRST
+HALF_TWO = base.LANE_HALF_SECOND
 BURN_UID = base.BURN_UID
 
 
@@ -260,15 +263,15 @@ def split(uptime=None):
 
 def test_the_cut_goes_to_the_burn_not_to_other_miners() -> None:
     full = split()
-    assert full == {BURN_UID: W - LANE, 19: 3277, 20: 3276}
+    assert full == {BURN_UID: W - LANE, 19: HALF_ONE, 20: HALF_TWO}
     cut = split({19: 9700})
     assert cut[20] == full[20]
-    assert cut[19] == 3277 * 9700 // 10_000
+    assert cut[19] == HALF_ONE * 9700 // 10_000
     assert cut[BURN_UID] == W - cut[19] - cut[20]
 
 
 def test_a_zero_factor_drops_the_miner_from_the_vector() -> None:
-    assert split({19: 0}) == {BURN_UID: W - 3276, 20: 3276}
+    assert split({19: 0}) == {BURN_UID: W - HALF_TWO, 20: HALF_TWO}
 
 
 @pytest.mark.parametrize("bad", [10_000, -1, True, "9500"])
@@ -337,8 +340,8 @@ def test_low_uptime_scales_the_plan_and_binds_it() -> None:
     }
     assert scaled.evidence_digest != planned.evidence_digest
     weights = dict(zip(scaled.wire_uids, scaled.wire_weights, strict=True))
-    assert weights[19] == 3277 * 9700 // 10_000
-    assert weights[20] == 3276
+    assert weights[19] == HALF_ONE * 9700 // 10_000
+    assert weights[20] == HALF_TWO
     assert sum(scaled.wire_weights) == W
 
 
@@ -465,4 +468,4 @@ def test_the_cycle_applies_the_rule_from_the_spool(tmp_path: Path, monkeypatch) 
     assert result["uptime"]["hotkeys"][ONE]["factor_bps"] == 0
     assert submitted[0].uptime_bps_by_uid == ((19, 0),)
     assert 19 not in result["wire_uids"]
-    assert result["wire_weights"][result["wire_uids"].index(20)] == 3276
+    assert result["wire_weights"][result["wire_uids"].index(20)] == HALF_TWO

@@ -25,6 +25,7 @@ from cathedral_thin.independent_runtime import direct_validator as runtime
 from cathedral_thin.independent_runtime import escape_receipts
 from cathedral_thin.independent_runtime.direct_contract import (
     ESCAPE_FEED_DEFAULT_SOURCE,
+    ESCAPE_LANE_SHARE,
     DirectValidatorError,
 )
 from cathedral_thin.independent_runtime.direct_writer import STATUS_CONFIRMED
@@ -48,6 +49,9 @@ REPO = Path(__file__).resolve().parents[2]
 BREAKER = "5Breaker"
 BREAKER_UID = 23
 NOW = 1_800_000_000.0
+# The escape lane as plans print it and as an integer budget of 65535.
+ESCAPE_SHARE = str(ESCAPE_LANE_SHARE)
+ESCAPE_LANE = int(ESCAPE_LANE_SHARE * W)
 TEST_KEY = Ed25519PrivateKey.from_private_bytes(b"\x07" * 32)
 
 
@@ -364,11 +368,15 @@ def test_valid_receipt_weights_the_breaker_uid(test_signer) -> None:
     assert summary["status"] == "APPLIED"
     assert summary["accepted"] == 1
     weights = dict(zip(blended.wire_uids, blended.wire_weights, strict=True))
-    # Each lane is 6553 of 65535 (10 percent, floored); the rest is burned.
-    assert weights == {base.BURN_UID: 52429, 19: 6553, BREAKER_UID: 6553}
+    # Each lane is its owner-set share of 65535, floored; the rest is burned.
+    assert weights == {
+        base.BURN_UID: W - base.LANE - ESCAPE_LANE,
+        19: base.LANE,
+        BREAKER_UID: ESCAPE_LANE,
+    }
     assert sum(weights.values()) == W
     assert blended.identity()["escape"] == {
-        "fraction": "1/10",
+        "fraction": ESCAPE_SHARE,
         "units_by_uid": [[BREAKER_UID, 1]],
         "uid_hotkeys": [[BREAKER_UID, BREAKER]],
     }
@@ -390,13 +398,19 @@ def test_blend_splits_the_share_by_break_count(test_signer, monkeypatch) -> None
         receipt(room_id="c", hotkey=second),
     ]
     # The configured fraction only switches the lane on: the share paid is the
-    # owner-set 10 percent, split 2:1 by break count.
+    # owner-set escape share, split 2:1 by break count.
     blended, summary = runtime.apply_escape_receipts(
         planned, config("1/20"), now=NOW, load=lambda _source: receipts
     )
-    assert summary["fraction"] == "1/10"
+    assert summary["fraction"] == ESCAPE_SHARE
     weights = dict(zip(blended.wire_uids, blended.wire_weights, strict=True))
-    assert weights == {base.BURN_UID: 52429, 19: 6553, BREAKER_UID: 4369, 31: 2184}
+    one_third = round(Fraction(ESCAPE_LANE, 3))
+    assert weights == {
+        base.BURN_UID: W - base.LANE - ESCAPE_LANE,
+        19: base.LANE,
+        BREAKER_UID: ESCAPE_LANE - one_third,
+        31: one_third,
+    }
 
 
 def test_no_breaks_or_unreadable_source_leave_the_plan_unchanged(test_signer) -> None:
@@ -666,16 +680,16 @@ def test_weight_fraction_is_capped_at_one_tenth() -> None:
 
 def test_a_five_percent_setting_still_pays_the_owner_set_share(test_signer) -> None:
     # Hosts that followed the earlier rollout have 0.05 in direct.env. It
-    # still starts and turns the lane on, and the lane pays 10 percent.
+    # still starts and turns the lane on, and the lane pays the owner-set share.
     planned = machine_plan()
     blended, summary = runtime.apply_escape_receipts(
         planned, config("1/20"), now=NOW, load=lambda _source: [receipt()]
     )
     assert summary["status"] == "APPLIED"
-    assert blended.escape_fraction == "1/10"
+    assert blended.escape_fraction == ESCAPE_SHARE
     weights = dict(zip(blended.wire_uids, blended.wire_weights, strict=True))
     assert sum(weights.values()) == W
-    assert weights[BREAKER_UID] == 6553
+    assert weights[BREAKER_UID] == ESCAPE_LANE
 
 
 def test_http_404_leaves_the_plan_unchanged(test_signer) -> None:
