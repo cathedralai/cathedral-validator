@@ -26,17 +26,17 @@ INSTALLER_PATH = ROOT / "deploy" / "validator-update" / "install_updater_bundle.
 # refuses a drift.
 BOOTSTRAP_BASE = (
     "https://github.com/cathedralai/cathedral-validator/releases/download/"
-    "validator-bootstrap-production-s6-46da260ec0460d3305420149f09bced27dbbb9461116d39b2df4d00773045b58"
+    "validator-bootstrap-production-s7-ab7693e14d802eae89388303670673418eef6f160bb1c3fcfc47728efd860c16"
 )
 BOOTSTRAP_FILES = {
     "updater-bootstrap.tar.gz": (
-        "29896c8e0c12edf45f4325e566de713fbd81b12c6f31d03e8986ff887b6395e4"
+        "76af4068235773bfc3c0e747b555da3e0807e488f4e891766b072b40265e2e0f"
     ),
     "updater-bootstrap.manifest.json": (
-        "46da260ec0460d3305420149f09bced27dbbb9461116d39b2df4d00773045b58"
+        "ab7693e14d802eae89388303670673418eef6f160bb1c3fcfc47728efd860c16"
     ),
     "updater-bootstrap.manifest.sig": (
-        "d1ad1a57c1d10910c71512676863ef2eaf74ca1a57a9ead1435fa1f7d971f697"
+        "ab06b7ac345ee4542296bdcab53adb0c38549cac007f13c89eb8704443edd2ff"
     ),
     "bootstrap-signing-public-key.pem": (
         "390a10b2e18f1d9eeffd5146e166cc518cc13bb03c6f2784c101456d8042809e"
@@ -45,7 +45,7 @@ BOOTSTRAP_FILES = {
 BOOTSTRAP_KEY_FINGERPRINT = (
     "sha256:9339edaba134edcea3b7f84e15a1f3b853b173be2cc645dbc6898c06ba996013"
 )
-MINIMUM_BOOTSTRAP_SEQUENCE = 6
+MINIMUM_BOOTSTRAP_SEQUENCE = 7
 STABLE_METADATA_URL_PREFIX = "CATHEDRAL_VALIDATOR_STABLE_METADATA_URL="
 
 # The signed installer refuses group-writable ancestors. Official Ubuntu
