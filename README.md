@@ -25,7 +25,7 @@ Never copy a coldkey, mnemonic, or coldkey password to this host.
 ```bash
 curl -fsSL --proto '=https' --tlsv1.2 -o install.sh \
   https://raw.githubusercontent.com/cathedralai/cathedral-validator/main/scripts/install.sh &&
-echo 'bfa1e23b7c85a735000d7f31912c3b1f7b1142bbe9a53e19c51994fc5d0aa017  install.sh' | sha256sum -c &&
+echo '36558423c73d8813347b9cd658605c7ece0d14e8f02929b5b07139f1b7f0b701  install.sh' | sha256sum -c &&
 sudo bash install.sh
 ```
 

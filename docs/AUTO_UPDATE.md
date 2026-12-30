@@ -121,22 +121,22 @@ therefore stays usable for new hosts after later stable publications, and
 routine updates follow the monotonic signed release contract from the start.
 
 <!-- BEGIN GENERATED UPDATER BOOTSTRAP -->
-Published bootstrap, sequence 6, signed 2026-12-02T19:50:49Z, valid until
-2027-01-01T19:50:49Z, immutable release tag `validator-bootstrap-production-s6-46da260ec0460d3305420149f09bced27dbbb9461116d39b2df4d00773045b58`:
+Published bootstrap, sequence 7, signed 2026-12-30T18:29:48Z, valid until
+2027-03-30T18:29:48Z, immutable release tag `validator-bootstrap-production-s7-ab7693e14d802eae89388303670673418eef6f160bb1c3fcfc47728efd860c16`:
 
-- bundle: `https://github.com/cathedralai/cathedral-validator/releases/download/validator-bootstrap-production-s6-46da260ec0460d3305420149f09bced27dbbb9461116d39b2df4d00773045b58/updater-bootstrap.tar.gz`
-  (`29896c8e0c12edf45f4325e566de713fbd81b12c6f31d03e8986ff887b6395e4`)
-- manifest: `https://github.com/cathedralai/cathedral-validator/releases/download/validator-bootstrap-production-s6-46da260ec0460d3305420149f09bced27dbbb9461116d39b2df4d00773045b58/updater-bootstrap.manifest.json`
-  (`46da260ec0460d3305420149f09bced27dbbb9461116d39b2df4d00773045b58`)
-- signature: `https://github.com/cathedralai/cathedral-validator/releases/download/validator-bootstrap-production-s6-46da260ec0460d3305420149f09bced27dbbb9461116d39b2df4d00773045b58/updater-bootstrap.manifest.sig`
-  (`d1ad1a57c1d10910c71512676863ef2eaf74ca1a57a9ead1435fa1f7d971f697`)
-- bootstrap public key: `https://github.com/cathedralai/cathedral-validator/releases/download/validator-bootstrap-production-s6-46da260ec0460d3305420149f09bced27dbbb9461116d39b2df4d00773045b58/bootstrap-signing-public-key.pem`
+- bundle: `https://github.com/cathedralai/cathedral-validator/releases/download/validator-bootstrap-production-s7-ab7693e14d802eae89388303670673418eef6f160bb1c3fcfc47728efd860c16/updater-bootstrap.tar.gz`
+  (`76af4068235773bfc3c0e747b555da3e0807e488f4e891766b072b40265e2e0f`)
+- manifest: `https://github.com/cathedralai/cathedral-validator/releases/download/validator-bootstrap-production-s7-ab7693e14d802eae89388303670673418eef6f160bb1c3fcfc47728efd860c16/updater-bootstrap.manifest.json`
+  (`ab7693e14d802eae89388303670673418eef6f160bb1c3fcfc47728efd860c16`)
+- signature: `https://github.com/cathedralai/cathedral-validator/releases/download/validator-bootstrap-production-s7-ab7693e14d802eae89388303670673418eef6f160bb1c3fcfc47728efd860c16/updater-bootstrap.manifest.sig`
+  (`ab06b7ac345ee4542296bdcab53adb0c38549cac007f13c89eb8704443edd2ff`)
+- bootstrap public key: `https://github.com/cathedralai/cathedral-validator/releases/download/validator-bootstrap-production-s7-ab7693e14d802eae89388303670673418eef6f160bb1c3fcfc47728efd860c16/bootstrap-signing-public-key.pem`
   (`390a10b2e18f1d9eeffd5146e166cc518cc13bb03c6f2784c101456d8042809e`)
 - bootstrap signing key fingerprint, to be pinned independently: `sha256:9339edaba134edcea3b7f84e15a1f3b853b173be2cc645dbc6898c06ba996013`
 - runtime release key fingerprint bound inside the signed manifest: `sha256:56a0284790edac88e6b62e8256c43900ff3a43e590e0696c62ad224b5e0766bf`
-- bootstrap sequence checkpoint: 6
+- bootstrap sequence checkpoint: 7
 - stable metadata URL: `https://raw.githubusercontent.com/cathedralai/cathedral-validator/validator-release-channel/validator/stable.json`
-- authenticated stable minimum sequence: 14, bound metadata SHA-256 `804c0bd8017d290bc6140306e4ddfdb6498faa1fd30825a7038b29af227b14fc`
+- authenticated stable minimum sequence: 18, bound metadata SHA-256 `cfd941076bd012139b5e21cd08762a8db052437140f0b163207a84b49c4bdf12`
 
 The install script, `scripts/install.sh`, is pinned by digest on the README.
 It passes the bootstrap key only through `--bootstrap-public-key`, its pin
