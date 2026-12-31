@@ -87,6 +87,10 @@ from .escape_receipts import (
     load_receipt_feed,
     score_escape_receipts,
 )
+from .referral_receipts import (
+    referral_source_from_environment,
+    score_referral_receipts,
+)
 from .fleet_score import (
     DISCOVERY_RESPONSE_DEADLINE_SECONDS,
     FULL_CYCLE_RESPONSE_DEADLINE_SECONDS,
@@ -842,6 +846,111 @@ def apply_compute_anchor(
     return anchored, summary
 
 
+def apply_referral_receipts(
+    plan: DirectWeightPlan,
+    source: str | None,
+    *,
+    mode: str | None = None,
+    now: float | None = None,
+    load: Callable[[str], list[object]] | None = None,
+    deadline_monotonic: float | None = None,
+) -> tuple[DirectWeightPlan, dict[str, object]]:
+    """Pay Refer and Earn receipts the Alpha they name, from the referral lane.
+
+    Shadow returns ``plan`` itself, so the plan, its identity and the vector
+    are byte-identical to a release without the lane; the summary is for the
+    cycle event only. Enforce adds the lane and binds the receipt digests into
+    the evidence digest. A feed that cannot be read, or a scoring failure,
+    leaves the plan unchanged in both: that part of the vector stays burned and
+    the cycle still writes. The read keeps the writer's time back, as the
+    escape read does.
+    """
+
+    mode = direct_contract.REFERRAL_LANE_MODE if mode is None else mode
+    if mode not in direct_contract.REFERRAL_LANE_MODES or mode == "off":
+        raise DirectValidatorError("referral lane mode does not read the feed")
+    summary: dict[str, object] = {
+        "mode": mode,
+        "share": str(direct_contract.REFERRAL_LANE_SHARE),
+    }
+    if source is None:
+        return plan, {**summary, "status": "DISABLED"}
+    timeout = FEED_TOTAL_TIMEOUT_SECONDS
+    if deadline_monotonic is not None:
+        timeout = min(
+            timeout,
+            deadline_monotonic - time.monotonic() - ESCAPE_FEED_WRITER_RESERVE_SECONDS,
+        )
+    if timeout <= 0:
+        return plan, {
+            **summary,
+            "status": "SOURCE_UNAVAILABLE",
+            "error": "cycle deadline",
+        }
+    clock = time.time() if now is None else now
+    loader = load or (
+        lambda path: load_receipt_feed(
+            path,
+            timeout=timeout,
+            window_seconds=direct_contract.REFERRAL_PAY_WINDOW_SECONDS,
+            now=clock,
+        )
+    )
+    try:
+        receipts = loader(source)
+    except Exception as exc:  # noqa: BLE001 - never fails the cycle
+        error = str(exc) if isinstance(exc, EscapeReceiptError) else type(exc).__name__
+        return plan, {**summary, "status": "SOURCE_UNAVAILABLE", "error": error[:200]}
+    try:
+        referral_round = score_referral_receipts(
+            receipts,
+            registered={
+                hotkey: uid
+                for hotkey, uid in (plan.snapshot.registered_hotkeys or {}).items()
+                if hotkey not in REFUSE_HOTKEYS
+                and hotkey != CANARY_HOTKEY
+                # The burn destination is never a lane recipient.
+                and hotkey != plan.burn_hotkey
+            },
+            validator_uid=plan.snapshot.validator_uid,
+            now=clock,
+        )
+        summary.update(referral_round.summary())
+        if not referral_round.rao_by_uid:
+            return plan, {**summary, "status": "NOTHING_OWED"}
+        lane = direct_contract.referral_lane_weights(
+            referral_round.rao_by_uid, dict(referral_round.uid_hotkeys)
+        )
+        summary["weight_by_uid"] = [list(row) for row in sorted(lane.items())]
+        paid = dataclasses.replace(
+            plan,
+            evidence_digest="sha256:"
+            + hashlib.sha256(
+                canonical_document_bytes(
+                    {
+                        "direct_evidence_digest": plan.evidence_digest,
+                        "referral": referral_round.evidence(),
+                    }
+                )
+            ).hexdigest(),
+            referral_rao_by_uid=referral_round.rao_by_uid,
+            referral_uid_hotkeys=referral_round.uid_hotkeys,
+        )
+        wire_uids, wire_weights = paid.expected_vector()
+        paid = dataclasses.replace(paid, wire_uids=wire_uids, wire_weights=wire_weights)
+        paid.kwargs()
+    except Exception as exc:  # noqa: BLE001 - never fails the cycle
+        error = (
+            str(exc)
+            if isinstance(exc, (EscapeReceiptError, DirectValidatorError))
+            else type(exc).__name__
+        )
+        return plan, {**summary, "status": "SCORING_UNAVAILABLE", "error": error[:200]}
+    if mode != "enforce":
+        return plan, {**summary, "status": "SHADOW"}
+    return paid, {**summary, "status": "APPLIED"}
+
+
 def _verifier_outage(result: MultiComputeRound) -> bool:
     """True when an INFRA verdict may mean this validator's verifier is down.
 
@@ -1237,6 +1346,7 @@ def _run_direct_cycle_unlocked(
     snp_roster: SnpRosterExport | None = None,
     escape_config: EscapeReceiptConfig | None = None,
     compute_anchor_source: str | None = None,
+    referral_source: str | None = None,
 ) -> dict[str, Any]:
     """Recover first, otherwise derive and submit at most one fresh vector.
 
@@ -1337,6 +1447,12 @@ def _run_direct_cycle_unlocked(
         plan, anchor_summary = apply_compute_anchor(
             plan, compute_anchor_source, deadline_monotonic=cycle_deadline
         )
+    # Last, so a slow referral feed cannot starve the reads that pay miners.
+    referral_summary: dict[str, object] | None = None
+    if direct_contract.REFERRAL_LANE_MODE != "off":
+        plan, referral_summary = apply_referral_receipts(
+            plan, referral_source, deadline_monotonic=cycle_deadline
+        )
     evidence_completed = time.monotonic()
     if evidence_completed >= cycle_deadline:
         raise DirectValidatorError("full evidence cycle expired before submission")
@@ -1421,6 +1537,8 @@ def _run_direct_cycle_unlocked(
         event["escape_receipts"] = escape_summary
     if anchor_summary is not None:
         event["compute_anchor"] = anchor_summary
+    if referral_summary is not None:
+        event["referral_receipts"] = referral_summary
     anchor_burned = (
         anchor_summary.get("compute_lane_burned")
         if anchor_summary is not None
@@ -1617,6 +1735,7 @@ def run_direct_cycle(
     snp_roster: SnpRosterExport | None = None,
     escape_config: EscapeReceiptConfig | None = None,
     compute_anchor_source: str | None = None,
+    referral_source: str | None = None,
 ) -> dict[str, Any]:
     """Run one complete cycle while excluding a release activation.
 
@@ -1660,6 +1779,7 @@ def run_direct_cycle(
             snp_roster=snp_roster,
             escape_config=escape_config,
             compute_anchor_source=compute_anchor_source,
+            referral_source=referral_source,
         )
 
 
@@ -2062,6 +2182,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         compute_anchor_source = delivery_source_from_environment()
     except EscapeReceiptError as exc:
         raise SystemExit(f"delivery receipt source refused: {exc}") from exc
+    # An off lane ignores the setting, so a stray line cannot stop a validator.
+    referral_source: str | None = None
+    if direct_contract.REFERRAL_LANE_MODE != "off":
+        try:
+            referral_source = referral_source_from_environment()
+        except EscapeReceiptError as exc:
+            raise SystemExit(f"referral receipt source refused: {exc}") from exc
     snp_roster, snp_roster_event = snp_roster_from_environment()
     if snp_roster_event is not None:
         _print_event(snp_roster_event)
@@ -2236,6 +2363,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     snp_roster=snp_roster,
                     escape_config=escape_config,
                     compute_anchor_source=compute_anchor_source,
+                    referral_source=referral_source,
                 )
                 print(json.dumps(event, sort_keys=True, default=str), flush=True)
                 shadow_event = _capacity_shadow_event(event, capacity_shadow, netuid)

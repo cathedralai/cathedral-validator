@@ -1,0 +1,33 @@
+{
+  "next_cursor": null,
+  "receipts": [
+    {
+      "alpha_rao": 10000000000,
+      "approved_at": 1799913600,
+      "key_id": "test",
+      "miner_hotkey": "5Earner",
+      "offer": "customer",
+      "person_id": "person000000000001",
+      "person_total_usd_cents": 1000,
+      "receipt_id": "receipt000000000001",
+      "schema": "cathedral_referral_receipt_v0",
+      "sig": "gvK/x4l5wRIS0F/Wc7ObfkNYh7dpH58YObu9x4gvmIPbVEAf9IhPtJ1bBckW6YjSe0WIPROEptpw9c/+jBlIBA==",
+      "signer": "control_plane",
+      "usd_cents": 1000
+    },
+    {
+      "alpha_rao": 10000000000,
+      "approved_at": 1799913600,
+      "key_id": "test",
+      "miner_hotkey": "5Earner",
+      "offer": "video",
+      "person_id": "person000000000001",
+      "person_total_usd_cents": 6000,
+      "receipt_id": "receipt000000000002",
+      "schema": "cathedral_referral_receipt_v0",
+      "sig": "eOs4lFUukIPbyxYSTkg0S0p8H3XujuqBt41hMTji5CiqULqwn+D0y7UhghmdjRNfyMO5Fuu2kQUy+fZaIJ6PDw==",
+      "signer": "control_plane",
+      "usd_cents": 5000
+    }
+  ]
+}
