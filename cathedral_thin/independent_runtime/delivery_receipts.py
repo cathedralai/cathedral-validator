@@ -8,7 +8,14 @@ with the seconds it ran in the hour and the sha256 of the hotel-signed create
 receipt that attested it. The receipt shape is the escape feed's: a signed body
 plus ``sig``, ``key_id`` and ``signer``, signed by the same pinned contest key
 set. ``schema`` keeps the two apart: this module accepts only the delivery
-schema and the escape verifier only its own.
+schemas and the escape verifier only its own.
+
+There are two delivery schemas. ``v0`` says how long rooms ran, and earns
+nothing under the set rate. ``v1`` is the same receipt after the control plane
+has checked who rented: it lists only rooms that somebody other than the miner
+paid for with money, gives each room's memory, and counts the rooms that were
+left out and why (``left_out``). Only ``v1`` rooms earn, so the rate cannot
+pay anyone before the control plane signs that check.
 
 This module verifies each receipt, refuses unattested or malformed rooms,
 counts each room once per hour, and returns delivered hours per hotkey as
@@ -16,7 +23,7 @@ exact fractions: the ``DeliveredHoursFeed`` input of the open-season rule.
 Feed errors raise, so a caller that fails open (the open-season rule) leaves
 the fleet whole. The direct validator reads it for the compute anchor
 (AB#822, ``read_anchor_delivery``): in shadow it only reports, in enforce it
-splits the compute lane by delivered room-seconds.
+pays a set rate for rented GiB-seconds.
 
 Key rotation: a ``key_id`` must cover the hour's end (the earliest moment the
 hour can be signed). The control plane signs on read, so a key added with a
@@ -58,6 +65,7 @@ from .escape_receipts import (
 )
 
 RECEIPT_SCHEMA = "cathedral_delivery_receipt_v0"
+RENTED_RECEIPT_SCHEMA = "cathedral_delivery_receipt_v1"
 WINDOW_SECONDS = 3600
 DEFAULT_LOOKBACK_SECONDS = 24 * 3600
 MAX_LOOKBACK_SECONDS = 7 * 24 * 3600
@@ -67,6 +75,7 @@ MAX_FUTURE_SKEW_SECONDS = 300
 MAX_ROOMS_PER_RECEIPT = 4096
 MAX_HOTKEY_CHARS = 64
 MAX_ROOM_ID_CHARS = 256
+MAX_ROOM_MEMORY_GIB = 1024
 
 _BODY_FIELDS = frozenset(
     {
@@ -81,6 +90,11 @@ _BODY_FIELDS = frozenset(
 )
 _OUTER_FIELDS = frozenset({"sig", "key_id", "signer"})
 _ROOM_FIELDS = frozenset({"room_id", "seconds", "attestation_sha256"})
+_RENTED_BODY_FIELDS = _BODY_FIELDS | {"left_out"}
+_RENTED_ROOM_FIELDS = _ROOM_FIELDS | {"memory_gib"}
+# Why the control plane left a room out: the miner, or an account tied to the
+# miner, rented it; or no money was paid for it (free time or bonus credit).
+LEFT_OUT_REASONS = frozenset({"self_rented", "not_paid"})
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
@@ -97,6 +111,8 @@ class VerifiedDelivery:
     hotkey: str
     rooms: tuple[tuple[str, int], ...]  # (room_id, seconds), sorted by room_id
     key_id: str
+    # Memory per room, for a receipt that states the renter check; else None.
+    memory_gib: Mapping[str, int] | None = None
 
 
 def _int(value: object, label: str) -> int:
@@ -106,20 +122,46 @@ def _int(value: object, label: str) -> int:
 
 
 def signed_body(receipt: Mapping[str, Any]) -> dict[str, Any]:
-    return {name: receipt.get(name) for name in sorted(_BODY_FIELDS)}
+    fields = (
+        _RENTED_BODY_FIELDS
+        if receipt.get("schema") == RENTED_RECEIPT_SCHEMA
+        else _BODY_FIELDS
+    )
+    return {name: receipt.get(name) for name in sorted(fields)}
 
 
-def _check_rooms(rows: object) -> tuple[tuple[str, int], ...]:
+def _check_left_out(value: object) -> None:
+    """A v1 receipt must count the rooms it left out, for every reason."""
+
+    if not isinstance(value, dict) or set(value) != LEFT_OUT_REASONS:
+        raise DeliveryReceiptError("left_out must count every reason")
+    if any(_int(count, "left_out count") < 0 for count in value.values()):
+        raise DeliveryReceiptError("left_out count must not be negative")
+
+
+def _check_memory(rows: Iterable[Mapping[str, Any]]) -> dict[str, int]:
+    """Memory per room of a v1 receipt whose rooms are already checked."""
+
+    memory: dict[str, int] = {}
+    for row in rows:
+        gib = _int(row["memory_gib"], "memory_gib")
+        if not 0 < gib <= MAX_ROOM_MEMORY_GIB:
+            raise DeliveryReceiptError("memory_gib is out of range")
+        memory[row["room_id"]] = gib
+    return memory
+
+
+def _check_rooms(
+    rows: object, fields: frozenset[str] = _ROOM_FIELDS
+) -> tuple[tuple[str, int], ...]:
     if not isinstance(rows, list) or not rows:
         raise DeliveryReceiptError("rooms required")
     if len(rows) > MAX_ROOMS_PER_RECEIPT:
         raise DeliveryReceiptError("too many rooms")
     rooms: dict[str, int] = {}
     for row in rows:
-        if not isinstance(row, dict) or set(row) != _ROOM_FIELDS:
-            raise DeliveryReceiptError(
-                "room must have room_id, seconds, attestation_sha256"
-            )
+        if not isinstance(row, dict) or set(row) != fields:
+            raise DeliveryReceiptError(f"room must have {', '.join(sorted(fields))}")
         room_id = row["room_id"]
         if (
             not isinstance(room_id, str)
@@ -148,9 +190,12 @@ def verify_delivery_receipt(
 
     if not isinstance(receipt, dict):
         raise DeliveryReceiptError("receipt must be an object")
-    if receipt.get("schema") != RECEIPT_SCHEMA:
+    if receipt.get("schema") not in (RECEIPT_SCHEMA, RENTED_RECEIPT_SCHEMA):
         raise DeliveryReceiptError("bad delivery receipt schema")
-    if set(receipt) - _OUTER_FIELDS != _BODY_FIELDS:
+    rented = receipt["schema"] == RENTED_RECEIPT_SCHEMA
+    if set(receipt) - _OUTER_FIELDS != (
+        _RENTED_BODY_FIELDS if rented else _BODY_FIELDS
+    ):
         raise DeliveryReceiptError("delivery receipt fields do not match the schema")
     if receipt.get("signer") != "control_plane":
         raise DeliveryReceiptError("signer must be control_plane")
@@ -164,7 +209,13 @@ def verify_delivery_receipt(
     hotkey = receipt["miner_hotkey"]
     if not isinstance(hotkey, str) or not hotkey or len(hotkey) > MAX_HOTKEY_CHARS:
         raise DeliveryReceiptError("miner_hotkey required")
-    rooms = _check_rooms(receipt["rooms"])
+    rooms = _check_rooms(
+        receipt["rooms"], _RENTED_ROOM_FIELDS if rented else _ROOM_FIELDS
+    )
+    memory_gib: dict[str, int] | None = None
+    if rented:
+        _check_left_out(receipt["left_out"])
+        memory_gib = _check_memory(receipt["rooms"])
     if _int(receipt["room_seconds"], "room_seconds") != sum(s for _, s in rooms):
         raise DeliveryReceiptError("room_seconds is not the sum of its rooms")
     sig_b64 = receipt.get("sig")
@@ -197,6 +248,7 @@ def verify_delivery_receipt(
         hotkey=hotkey,
         rooms=rooms,
         key_id=matched.key_id,
+        memory_gib=memory_gib,
     )
 
 
@@ -208,6 +260,10 @@ class DeliveryRound:
     accepted_digests: tuple[str, ...]
     refused: Mapping[str, int] = field(default_factory=dict)
     signer_set_sha256: str = ""
+    # What the set rate pays: room-seconds times memory, over receipts that
+    # state the renter check only, and how many such receipts were accepted.
+    rented_gib_seconds: Mapping[str, int] = field(default_factory=dict)
+    rented_receipts: int = 0
 
     def evidence(self) -> dict[str, object]:
         return {
@@ -235,7 +291,9 @@ def score_delivered_hours(
     same signed body twice counts once (``replay``); a second receipt for one
     (hour, hotkey) is refused (``duplicate_window``); a room already counted in
     an hour under another receipt is dropped from the later one
-    (``duplicate_room``). Order: hour, then digest.
+    (``duplicate_room``). Order: hour, then receipts that state the renter
+    check, then digest, so an older receipt for the same hour never hides one
+    that earns.
     """
 
     if not math.isfinite(now):
@@ -257,12 +315,16 @@ def score_delivered_hours(
             refuse("invalid")  # key id rules from the shared signer set
         except (OverflowError, ValueError, TypeError, UnicodeError):
             refuse("invalid")
-    verified.sort(key=lambda item: (item.window_start, item.digest))
+    verified.sort(
+        key=lambda item: (item.window_start, item.memory_gib is None, item.digest)
+    )
 
     seen_digests: set[str] = set()
     seen_windows: set[tuple[int, str]] = set()
     seen_rooms: set[tuple[int, str]] = set()
     seconds_by_hotkey: dict[str, int] = {}
+    rented_gib_seconds: dict[str, int] = {}
+    rented_receipts = 0
     accepted: list[str] = []
     for item in verified:
         if item.digest in seen_digests:
@@ -280,12 +342,21 @@ def score_delivered_hours(
             continue
         seen_windows.add((item.window_start, item.hotkey))
         counted = 0
+        rented = 0
         for room_id, seconds in item.rooms:
             if (item.window_start, room_id) in seen_rooms:
                 refuse("duplicate_room")
                 continue
             seen_rooms.add((item.window_start, room_id))
             counted += seconds
+            if item.memory_gib is not None:
+                rented += seconds * item.memory_gib[room_id]
+        if item.memory_gib is not None:
+            rented_receipts += 1
+        if rented:
+            rented_gib_seconds[item.hotkey] = (
+                rented_gib_seconds.get(item.hotkey, 0) + rented
+            )
         if counted:
             seconds_by_hotkey[item.hotkey] = (
                 seconds_by_hotkey.get(item.hotkey, 0) + counted
@@ -301,6 +372,8 @@ def score_delivered_hours(
         signer_set_sha256=(
             PINNED_CONTEST_SIGNERS_SHA256 if signers is None else signers.source_sha256
         ),
+        rented_gib_seconds=dict(sorted(rented_gib_seconds.items())),
+        rented_receipts=rented_receipts,
     )
 
 

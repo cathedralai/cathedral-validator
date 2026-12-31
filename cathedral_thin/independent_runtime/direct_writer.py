@@ -291,7 +291,7 @@ def _validate_compute_anchor_rows(
     The mode is the release's, never a plan's choice: an enforce release
     signs only enforce plans, and any other release signs only plans without
     anchor units. Each anchor row must name an approved hotkey with a
-    verified machine this cycle and positive whole room-seconds.
+    verified machine this cycle and positive whole GiB-seconds.
     """
 
     release_mode = direct_contract.COMPUTE_ANCHOR_MODE
@@ -321,10 +321,10 @@ def _validate_compute_anchor_rows(
         or uid_hotkeys[uid] not in approved
         or raw_scores.get(uid, 0) <= 0
         or uid == plan.snapshot.validator_uid
-        or isinstance(seconds, bool)
-        or not isinstance(seconds, int)
-        or seconds <= 0
-        for uid, seconds in units.items()
+        or isinstance(amount, bool)
+        or not isinstance(amount, int)
+        or amount <= 0
+        for uid, amount in units.items()
     ):
         raise DirectValidatorError("direct plan compute anchor units are inconsistent")
     return set(units)
@@ -1225,7 +1225,7 @@ class DirectWeightWriter:
         )
         expected_uids, expected_weights = plan.expected_vector()
         # Exactly who may be weighted: approved hotkeys with a verified
-        # machine (in enforce, only those with delivered room-seconds),
+        # machine (in enforce, only those with rented GiB-seconds),
         # verified escape breakers, and the burn destination.
         payable_uids = (
             {
