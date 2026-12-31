@@ -36,6 +36,9 @@ Rules:
   ([Escape payout rollout](ESCAPE-PAYOUT-ROLLOUT.md)). While it is off, or its
   feed is unreadable, its 10 percent is burned.
 
+A third lane, for Refer and Earn, is drafted and off:
+[Refer and Earn lane](REFERRAL_LANE.md).
+
 ## A cycle always writes
 
 Machine verification never stops the write. Before the split, a round with a

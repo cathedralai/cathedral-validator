@@ -330,6 +330,37 @@ def _validate_compute_anchor_rows(
     return set(units)
 
 
+def _validate_referral_rows(
+    plan: DirectWeightPlan, uid_hotkeys: Mapping[int, str]
+) -> dict[int, str]:
+    """Return the referral UID to hotkey map after checking its shape.
+
+    Empty for every plan that owes no referral. The mode is the release's,
+    never a plan's choice: only an enforce release signs referral rows.
+    """
+
+    if not plan.referral_rao_by_uid and not plan.referral_uid_hotkeys:
+        return {}
+    hotkeys = dict(plan.referral_uid_hotkeys)
+    owed = dict(plan.referral_rao_by_uid)
+    if (
+        direct_contract.REFERRAL_LANE_MODE != "enforce"
+        or len(hotkeys) != len(plan.referral_uid_hotkeys)
+        or len(owed) != len(plan.referral_rao_by_uid)
+        or set(hotkeys) != set(owed)
+        or plan.snapshot.validator_uid in hotkeys
+        or any(
+            uid_hotkeys.get(uid, hotkey) != hotkey for uid, hotkey in hotkeys.items()
+        )
+        or any(
+            isinstance(rao, bool) or not isinstance(rao, int) or rao <= 0
+            for rao in owed.values()
+        )
+    ):
+        raise DirectValidatorError("direct plan referral rows are inconsistent")
+    return hotkeys
+
+
 def _validate_uptime_rows(
     plan: DirectWeightPlan, payable_compute_uids: set[int]
 ) -> None:
@@ -1191,6 +1222,7 @@ class DirectWeightWriter:
         machine_ids = dict(plan.machine_ids_by_uid)
         snapshot_hotkeys = {miner.uid: miner.hotkey for miner in plan.snapshot.miners}
         escape_hotkeys = _validate_escape_rows(plan, uid_hotkeys)
+        referral_hotkeys = _validate_referral_rows(plan, uid_hotkeys)
         anchor_uids = _validate_compute_anchor_rows(plan, uid_hotkeys, raw_scores)
         # The burn destination is the pinned subnet owner hotkey at the UID it
         # held at the anchor. It is never a lane recipient, and it is this
@@ -1206,6 +1238,7 @@ class DirectWeightWriter:
             or (plan.snapshot.registered_hotkeys or {}).get(burn_hotkey) != burn_uid
             or uid_hotkeys.get(burn_uid, burn_hotkey) != burn_hotkey
             or burn_uid in escape_hotkeys
+            or burn_uid in referral_hotkeys
             or (burn_uid == plan.snapshot.validator_uid)
             != (burn_hotkey == plan.snapshot.validator_hotkey)
         ):
@@ -1226,7 +1259,8 @@ class DirectWeightWriter:
         expected_uids, expected_weights = plan.expected_vector()
         # Exactly who may be weighted: approved hotkeys with a verified
         # machine (in enforce, only those with delivered room-seconds),
-        # verified escape breakers, and the burn destination.
+        # verified escape breakers, hotkeys owed a referral, and the burn
+        # destination.
         payable_uids = (
             {
                 uid
@@ -1235,7 +1269,7 @@ class DirectWeightWriter:
             }
             if anchor_uids is None
             else anchor_uids
-        ) | set(escape_hotkeys)
+        ) | (set(escape_hotkeys) | set(referral_hotkeys))
         if (
             len(uid_hotkeys) != len(plan.uid_hotkeys)
             or len(raw_scores) != len(plan.raw_scores)
@@ -1473,6 +1507,11 @@ class DirectWeightWriter:
             if not 0 <= uid < len(info_hotkeys) or info_hotkeys[uid] != hotkey:
                 raise DirectValidatorError(
                     "an escape receipt UID changed hotkey before direct signing"
+                )
+        for uid, hotkey in plan.referral_uid_hotkeys:
+            if not 0 <= uid < len(info_hotkeys) or info_hotkeys[uid] != hotkey:
+                raise DirectValidatorError(
+                    "a referral receipt UID changed hotkey before direct signing"
                 )
         # The burn share is safe only on the hotkey the chain itself names as
         # the subnet owner, at the UID it still holds at the sign head.
@@ -2068,12 +2107,16 @@ class DirectWeightWriter:
             raise DirectSubmissionContradiction(
                 "confirmation weight identities disagree"
             )
-        escape = identity.get("escape")
-        if escape is not None:
-            rows = escape.get("uid_hotkeys") if isinstance(escape, Mapping) else None
+        # A lane recipient need not serve an axon, so its identity comes from
+        # the lane's own rows.
+        for lane_name in ("escape", "referral"):
+            lane = identity.get(lane_name)
+            if lane is None:
+                continue
+            rows = lane.get("uid_hotkeys") if isinstance(lane, Mapping) else None
             if not isinstance(rows, list):
                 raise DirectSubmissionContradiction(
-                    "confirmation escape identity is malformed"
+                    f"confirmation {lane_name} identity is malformed"
                 )
             for row in rows:
                 if (
@@ -2086,7 +2129,7 @@ class DirectWeightWriter:
                     or uid_hotkeys.setdefault(row[0], row[1]) != row[1]
                 ):
                     raise DirectSubmissionContradiction(
-                        "confirmation escape identity is malformed"
+                        f"confirmation {lane_name} identity is malformed"
                     )
         if gated_burn and (
             uid_hotkeys.setdefault(burn_uid, burn_hotkey) != burn_hotkey

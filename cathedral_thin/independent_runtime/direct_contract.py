@@ -23,6 +23,26 @@ DIRECT_PLAN_SCHEMA = "cathedral_direct_validator_plan_v1"
 # miner.
 COMPUTE_LANE_SHARE = Fraction(1, 10)
 ESCAPE_LANE_SHARE = Fraction(1, 10)
+# Refer and Earn lane. Unlike the other two it pays amounts, not a split: each
+# signed receipt names the Alpha it owes, this share is only the ceiling for
+# everyone together, and whatever is not owed is burned. The share comes out of
+# the burn, never out of another lane. PROPOSED, not yet set by the owner.
+REFERRAL_LANE_SHARE = Fraction(1, 20)
+# "off" reads nothing and changes nothing. "shadow" reads the feed and reports
+# what it would pay in the cycle event; the plan and the vector are unchanged.
+# "enforce" pays it.
+REFERRAL_LANE_MODES = frozenset({"off", "shadow", "enforce"})
+REFERRAL_LANE_MODE = "off"
+# None until the control plane serves the feed.
+REFERRAL_FEED_DEFAULT_SOURCE: str | None = None
+# Each receipt is paid at a level rate over this long, from its approval.
+REFERRAL_PAY_WINDOW_SECONDS = 7 * 24 * 3600
+REFERRAL_PAY_WINDOW_BLOCKS = REFERRAL_PAY_WINDOW_SECONDS // 12
+# Alpha the subnet gives its miners in one block: 41 percent of one Alpha, the
+# network default. An Alpha halving or an owner change to the emission split
+# changes it, so check it on chain before "enforce". Too high here underpays,
+# too low overpays.
+MINER_ALPHA_RAO_PER_BLOCK = 410_000_000
 # Uptime factors (AB#327) are basis points; a full factor is never listed.
 UPTIME_BPS = 10_000
 
@@ -178,6 +198,33 @@ def _lane_weights(
     return weights
 
 
+def referral_lane_capacity_rao() -> int:
+    """The most Alpha, in rao, the whole referral lane can pay in one window."""
+
+    return int(
+        REFERRAL_LANE_SHARE * MINER_ALPHA_RAO_PER_BLOCK * REFERRAL_PAY_WINDOW_BLOCKS
+    )
+
+
+def referral_lane_weights(
+    rao_by_uid: Sequence[tuple[int, int]],
+    uid_hotkeys: Mapping[int, str],
+) -> dict[int, int]:
+    """Weight that pays each UID its owed Alpha evenly over the pay window.
+
+    Rounded down, so nobody is weighted above what they are owed. If everyone
+    together is owed more than the lane share, the share is split by amount
+    owed and each is paid less; the lane never grows.
+    """
+
+    budget = int(REFERRAL_LANE_SHARE * W)
+    # Validates every row, and is the answer when the lane is over its share.
+    scaled = _lane_weights(rao_by_uid, budget, uid_hotkeys)
+    window_rao = MINER_ALPHA_RAO_PER_BLOCK * REFERRAL_PAY_WINDOW_BLOCKS
+    owed = {uid: rao * W // window_rao for uid, rao in rao_by_uid}
+    return owed if sum(owed.values()) <= budget else scaled
+
+
 def gated_split_vector(
     raw_scores: Sequence[tuple[int, int]],
     uid_hotkeys: Mapping[int, str],
@@ -187,8 +234,10 @@ def gated_split_vector(
     escape_uid_hotkeys: Mapping[int, str],
     burn_uid: int,
     uptime_bps: Mapping[int, int] | None = None,
+    referral_rao: Sequence[tuple[int, int]] = (),
+    referral_uid_hotkeys: Mapping[int, str] | None = None,
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    """The only vector the direct path signs: two gated lanes and the burn.
+    """The only vector the direct path signs: the gated lanes and the burn.
 
     The compute lane splits ``COMPUTE_LANE_SHARE`` of W over the verified
     machine counts of approved hotkeys only. The escape lane splits
@@ -199,6 +248,9 @@ def gated_split_vector(
     ``uptime_bps`` (AB#327) scales a compute-lane UID's weight by its uptime
     factor in basis points after the split. What it cuts goes to the burn,
     never to another miner, so one miner's downtime cannot raise another's pay.
+
+    ``referral_rao`` is the Alpha owed to each UID by Refer and Earn receipts.
+    It is empty unless the referral lane is enforced.
     """
 
     if isinstance(burn_uid, bool) or not isinstance(burn_uid, int) or burn_uid < 0:
@@ -228,7 +280,9 @@ def gated_split_vector(
         # hotkey is on the approved list.
         if count > 0 and uid_hotkeys[uid] in approved_hotkeys:
             compute_rows.append((uid, count))
-    if any(uid == burn_uid for uid, _units in (*compute_rows, *escape_units)):
+    if any(
+        uid == burn_uid for uid, _units in (*compute_rows, *escape_units, *referral_rao)
+    ):
         raise DirectValidatorError("the burn UID cannot be paid by a lane")
     weights = _lane_weights(compute_rows, int(COMPUTE_LANE_SHARE * W), uid_hotkeys)
     for uid, bps in (uptime_bps or {}).items():
@@ -244,8 +298,10 @@ def gated_split_vector(
     escape = _lane_weights(
         tuple(escape_units), int(ESCAPE_LANE_SHARE * W), escape_uid_hotkeys
     )
-    for uid, weight in escape.items():
-        weights[uid] = weights.get(uid, 0) + weight
+    referral = referral_lane_weights(tuple(referral_rao), referral_uid_hotkeys or {})
+    for lane in (escape, referral):
+        for uid, weight in lane.items():
+            weights[uid] = weights.get(uid, 0) + weight
     weights[burn_uid] = W - sum(weights.values())
     uids = tuple(sorted(uid for uid, weight in weights.items() if weight > 0))
     values = tuple(weights[uid] for uid in uids)
@@ -391,6 +447,11 @@ class DirectWeightPlan:
     # then identity() and the vector are exactly the plan without it.
     uptime_bps_by_uid: tuple[tuple[int, int], ...] = ()
     uptime_rule: str = ""
+    # Alpha owed by Refer and Earn receipts, in rao per UID. Empty unless the
+    # lane is enforced and someone is owed, and then identity() and the vector
+    # are exactly the plan without it.
+    referral_rao_by_uid: tuple[tuple[int, int], ...] = ()
+    referral_uid_hotkeys: tuple[tuple[int, str], ...] = ()
 
     @property
     def compute_anchor_enforced(self) -> bool:
@@ -417,6 +478,11 @@ class DirectWeightPlan:
                 raise DirectValidatorError(
                     "escape UID hotkey disagrees with the miner row"
                 )
+        for uid, hotkey in self.referral_uid_hotkeys:
+            if miner_hotkeys.get(uid, hotkey) != hotkey:
+                raise DirectValidatorError(
+                    "referral UID hotkey disagrees with the miner row"
+                )
         if self.compute_anchor_mode not in COMPUTE_ANCHOR_MODES:
             raise DirectValidatorError("direct plan names an unknown anchor mode")
         return gated_split_vector(
@@ -429,6 +495,8 @@ class DirectWeightPlan:
             escape_uid_hotkeys=dict(self.escape_uid_hotkeys),
             burn_uid=self.burn_uid,
             uptime_bps=dict(self.uptime_bps_by_uid),
+            referral_rao=self.referral_rao_by_uid,
+            referral_uid_hotkeys=dict(self.referral_uid_hotkeys),
         )
 
     def burn_weight(self) -> int:
@@ -468,6 +536,14 @@ class DirectWeightPlan:
             document["uptime"] = {
                 "rule": self.uptime_rule,
                 "bps_by_uid": [list(row) for row in self.uptime_bps_by_uid],
+            }
+        if self.referral_rao_by_uid:
+            document["referral"] = {
+                "share": str(REFERRAL_LANE_SHARE),
+                "miner_alpha_rao_per_block": MINER_ALPHA_RAO_PER_BLOCK,
+                "pay_window_blocks": REFERRAL_PAY_WINDOW_BLOCKS,
+                "rao_by_uid": [list(row) for row in self.referral_rao_by_uid],
+                "uid_hotkeys": [list(row) for row in self.referral_uid_hotkeys],
             }
         return document
 
@@ -539,11 +615,20 @@ __all__ = [
     "DirectWeightPlan",
     "ESCAPE_LANE_SHARE",
     "FinalizedMetagraphSnapshot",
+    "MINER_ALPHA_RAO_PER_BLOCK",
     "PRIOR_DIRECT_VERSION_KEYS",
+    "REFERRAL_FEED_DEFAULT_SOURCE",
+    "REFERRAL_LANE_MODE",
+    "REFERRAL_LANE_MODES",
+    "REFERRAL_LANE_SHARE",
+    "REFERRAL_PAY_WINDOW_BLOCKS",
+    "REFERRAL_PAY_WINDOW_SECONDS",
     "SUBNET_OWNER_BURN_HOTKEYS",
     "UPTIME_BPS",
     "escape_blended_vector",
     "gated_split_vector",
+    "referral_lane_capacity_rao",
+    "referral_lane_weights",
     "require_netuid",
     "zero_burn_vector",
 ]
