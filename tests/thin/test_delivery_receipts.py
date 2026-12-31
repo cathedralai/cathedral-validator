@@ -56,6 +56,7 @@ def make(
     key=KEY,
     key_id="contest-2026-11b",
     attestation=ATTEST,
+    rooms_override=None,
     **overrides,
 ):
     body = {
@@ -70,12 +71,38 @@ def make(
             for rid, s in rooms
         ],
     }
+    if rooms_override is not None:
+        body["rooms"] = rooms_override
     body.update(overrides)
     receipt = dict(body)
     receipt["sig"] = base64.b64encode(key.sign(canonical_bytes(body))).decode()
     receipt["key_id"] = key_id
     receipt["signer"] = "control_plane"
     return receipt
+
+
+def make_rented(*, rooms=(("miner-x.r1", 1800, 4),), left_out=None, **kwargs):
+    """A receipt that states the renter check; rooms are (id, seconds, GiB)."""
+
+    return make(
+        schema=delivery.RENTED_RECEIPT_SCHEMA,
+        rooms=tuple((rid, seconds) for rid, seconds, _gib in rooms),
+        **{
+            "rooms_override": [
+                {
+                    "room_id": rid,
+                    "seconds": seconds,
+                    "attestation_sha256": ATTEST,
+                    "memory_gib": gib,
+                }
+                for rid, seconds, gib in rooms
+            ],
+            "left_out": (
+                {"self_rented": 0, "not_paid": 0} if left_out is None else left_out
+            ),
+        },
+        **kwargs,
+    )
 
 
 def score(receipts, **kwargs):
@@ -124,6 +151,95 @@ def test_an_escape_verifier_never_accepts_a_delivery_receipt():
 
 
 # ---------------------------------------------------------------- one receipt
+
+
+def test_a_receipt_with_the_renter_check_counts_memory():
+    item = delivery.verify_delivery_receipt(
+        make_rented(rooms=(("b", 60, 24), ("a", 3600, 2))), signers=SIGNERS
+    )
+    assert item.rooms == (("a", 3600), ("b", 60))
+    assert item.memory_gib == {"a": 2, "b": 24}
+    result = score([make_rented(rooms=(("b", 60, 24), ("a", 3600, 2)))])
+    assert result.refused == {}
+    assert result.rented_gib_seconds == {ALICE: 60 * 24 + 3600 * 2}
+    assert result.rented_receipts == 1
+    # Delivered hours are counted as before, whichever receipt says them.
+    assert result.hours_by_hotkey == {ALICE: Fraction(3660, 3600)}
+
+
+def test_a_receipt_without_the_renter_check_counts_no_memory():
+    item = delivery.verify_delivery_receipt(make(), signers=SIGNERS)
+    assert item.memory_gib is None
+    result = score([make()])
+    assert result.rented_gib_seconds == {} and result.rented_receipts == 0
+    assert result.hours_by_hotkey == {ALICE: Fraction(1, 2)}
+
+
+def test_the_golden_feed_does_not_state_the_renter_check():
+    result = score(GOLDEN["feed"]["receipts"], now=GOLDEN["now"])
+    assert result.rented_receipts == 0 and result.rented_gib_seconds == {}
+
+
+@pytest.mark.parametrize(
+    "left_out",
+    [
+        {},
+        {"self_rented": 0},
+        {"not_paid": 0},
+        {"self_rented": 0, "not_paid": 0, "other": 0},
+        {"self_rented": -1, "not_paid": 0},
+        {"self_rented": True, "not_paid": 0},
+        {"self_rented": 1.0, "not_paid": 0},
+        {"self_rented": None, "not_paid": 0},
+        0,
+        [],
+    ],
+)
+def test_the_renter_check_must_count_every_reason(left_out):
+    result = score([make_rented(left_out=left_out)])
+    assert result.refused == {"invalid": 1}
+    assert result.rented_gib_seconds == {}
+
+
+@pytest.mark.parametrize(
+    "gib", [0, -4, True, 4.0, "4", None, delivery.MAX_ROOM_MEMORY_GIB + 1]
+)
+def test_a_room_with_impossible_memory_is_refused(gib):
+    assert score([make_rented(rooms=(("r", 60, gib),))]).refused == {"invalid": 1}
+
+
+def test_the_two_receipt_shapes_never_mix():
+    old_with_check = make(left_out={"self_rented": 0, "not_paid": 0})
+    new_without_memory = make(
+        schema=delivery.RENTED_RECEIPT_SCHEMA,
+        left_out={"self_rented": 0, "not_paid": 0},
+    )
+    new_without_check = make(
+        schema=delivery.RENTED_RECEIPT_SCHEMA,
+        rooms_override=make_rented()["rooms"],
+    )
+    result = score([old_with_check, new_without_memory, new_without_check])
+    assert result.refused == {"invalid": 3}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda r: r["left_out"].update(self_rented=5),
+        lambda r: r["rooms"][0].update(memory_gib=24),
+        lambda r: r.update(schema=delivery.RECEIPT_SCHEMA),
+    ],
+)
+def test_the_signature_covers_the_renter_check_and_memory(change):
+    receipt = json.loads(json.dumps(make_rented()))
+    change(receipt)
+    assert score([receipt]).refused == {"invalid": 1}
+
+
+def test_a_room_under_two_miners_is_rented_from_one():
+    result = score([make_rented(hotkey=ALICE), make_rented(hotkey=BOB)])
+    assert result.refused == {"duplicate_room": 1}
+    assert sum(result.rented_gib_seconds.values()) == 1800 * 4
 
 
 def test_a_valid_receipt_verifies():

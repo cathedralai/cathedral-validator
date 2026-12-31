@@ -704,11 +704,12 @@ def apply_compute_anchor(
 
     Shadow returns ``plan`` itself, so the plan, its identity and the vector
     are byte-identical to a release without the anchor; the summary is for the
-    cycle event only, and a feed error changes nothing. Enforce pays the
-    compute lane over delivered room-seconds of approved hotkeys with a
-    verified machine this cycle, and burns the lane on a feed error (the
-    summary then names ``compute_lane_burned``). The approval gate itself
-    stays inside ``gated_split_vector``.
+    cycle event only, and a feed error changes nothing. Enforce pays approved
+    hotkeys with a verified machine this cycle a set rate for the GiB-seconds
+    customers rented, and burns the rest of the lane. Only receipts that state
+    the renter check earn. A feed error, or a feed with no such receipt, burns
+    the lane (the summary then names ``compute_lane_burned``). The approval
+    gate itself stays inside ``gated_split_vector``.
     """
 
     mode = direct_contract.COMPUTE_ANCHOR_MODE if mode is None else mode
@@ -775,14 +776,38 @@ def apply_compute_anchor(
                 "refused": dict(sorted(delivery.delivery_round.refused.items())),
             }
         )
+    approved = approved_miners.APPROVED_COMPUTE_HOTKEYS
+    units: tuple[tuple[int, int], ...] = ()
+    if delivery is not None:
+        rented = delivery.delivery_round.rented_gib_seconds
+        units = tuple(
+            (uid, rented[hotkey])
+            for uid, hotkey in plan.uid_hotkeys
+            if hotkey in approved
+            and verified.get(uid, 0) > 0
+            and rented.get(hotkey, 0) > 0
+        )
+        # What the set rate pays, or in shadow would pay. A UID listed under
+        # "uids" and not here earns nothing.
+        weights = direct_contract.compute_rate_weights(
+            units,
+            dict(plan.uid_hotkeys),
+            direct_contract.COMPUTE_FULL_LANE_GIB_SECONDS,
+        )
+        summary["rate"] = {
+            "full_lane_gib_seconds": direct_contract.COMPUTE_FULL_LANE_GIB_SECONDS,
+            "receipts_with_renter_check": delivery.delivery_round.rented_receipts,
+            "uids": {
+                str(uid): {"rented_gib_seconds": amount, "weight": weights[uid]}
+                for uid, amount in units
+            },
+        }
     if error is not None:
         summary["error"] = error
     if mode != "enforce":
         return plan, summary
 
-    approved = approved_miners.APPROVED_COMPUTE_HOTKEYS
     burned_reason: str | None = None
-    units: tuple[tuple[int, int], ...] = ()
     digests: tuple[str, ...] = ()
     refused: tuple[tuple[str, int], ...] = ()
     if delivery is None:
@@ -792,14 +817,9 @@ def apply_compute_anchor(
             else "delivery feed is unavailable"
         )
     else:
-        units = tuple(
-            (uid, delivered[hotkey])
-            for uid, hotkey in plan.uid_hotkeys
-            if hotkey in approved
-            and verified.get(uid, 0) > 0
-            and delivered.get(hotkey, 0) > 0
-        )
         digests = delivery.delivery_round.accepted_digests
+        if digests and not delivery.delivery_round.rented_receipts:
+            burned_reason = "no delivery receipt states the renter check"
         refused = tuple(sorted(delivery.delivery_round.refused.items()))
     anchored = dataclasses.replace(
         plan,

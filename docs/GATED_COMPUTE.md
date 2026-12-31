@@ -182,8 +182,8 @@ and 16 MiB; with many serving miners the byte cap shortens the lookback.
 ## Anchor to delivered rooms
 
 AB#822. A verified machine proves a sealed chip exists; it does not prove the
-chip serves customers. The compute anchor ties the compute lane to customer
-room-seconds delivered on the hotel the miner runs on that chip.
+chip serves customers. The compute anchor ties the compute lane to the time
+customers rent on the hotel the miner runs on that chip.
 
 The mode is the release constant `COMPUTE_ANCHOR_MODE` in
 `cathedral_thin/independent_runtime/direct_contract.py`, next to the lane
@@ -193,7 +193,7 @@ shares. No environment variable or host file changes it.
 |---|---|---|
 | `off` | No | Machine counts, as above |
 | `shadow` (this release) | Yes | Machine counts, unchanged; the cycle event reports what the anchor saw |
-| `enforce` | Yes | Delivered room-seconds; a feed error burns the compute lane |
+| `enforce` | Yes | A set rate for rented GiB-seconds, the rest burns; a feed error burns the compute lane |
 
 The feed:
 
@@ -209,7 +209,8 @@ The feed:
   minutes or more before the cycle's wall clock. The request sends `since` and
   `until` explicitly, and scoring runs with `now = until`, so the oldest hour
   is counted and nothing outside the 24 hours is.
-- Units: integer room-seconds per hotkey (the receipts are whole seconds).
+- Units: rented GiB-seconds, a room's whole seconds times its memory in GiB.
+  Customers pay by the GiB-hour, so a large room earns more than a small one.
 - Order and time: the read runs after the escape read, so a slow delivery feed
   cannot starve it, with the cycle deadline and the escape lane's slack.
   Running out of time is a feed error.
@@ -217,13 +218,63 @@ The feed:
 The rule:
 
 ```
-delivered(H) = integer room-seconds for hotkey H in the lookback, from verified receipts
+rented(H) = GiB-seconds for hotkey H in the lookback, from verified v1 receipts
 eligible(uid) = hotkey approved AND verified machines > 0 this cycle
-enforce: compute row (uid, delivered(H)) for each eligible uid with delivered(H) > 0
-         the lane splits COMPUTE_LANE_SHARE over room-seconds; no row at all: the lane burns
-         feed error, timeout or disabled feed: the lane burns, compute_lane.status = BURNED_UNPROVEN
-shadow:  weights unchanged; feed errors are reported only
+enforce: weight(uid) = floor(lane * rented(H) / COMPUTE_FULL_LANE_GIB_SECONDS) for each eligible uid
+         the rest of the lane burns
+         more rented in total than COMPUTE_FULL_LANE_GIB_SECONDS: the lane is full and splits by GiB-seconds
+         feed error, timeout, disabled feed, or no v1 receipt in the feed: the lane burns,
+         compute_lane.status = BURNED_UNPROVEN
+shadow:  weights unchanged; the event reports what the rate would pay; feed errors are reported only
 ```
+
+Why a set rate. Splitting the whole lane by delivery would pay all of it to
+whoever delivered anything, so on a quiet day one small rental would collect
+the lane. At a set rate, what a miner earns depends only on what customers
+rented from it.
+
+### The rate
+
+`COMPUTE_FULL_LANE_GIB_SECONDS` in `direct_contract.py` is the rented time that
+earns the whole lane. It is proposed at 60,000 GiB-hours a day, which is 2,500
+GiB rented around the clock.
+
+- **Keep it below the customer price.** If a GiB-hour earns more than a
+  customer pays for it, a miner profits by renting its own machine through
+  someone else's account, whatever the renter check finds. Compare them at
+  each release: `lane share * miner Alpha per day * Alpha price / 60,000`
+  against the list price of a GiB-hour.
+- **It moves with the Alpha price.** The validator reads no price. If Alpha
+  rises, raise the constant.
+- **Small amounts round to nothing.** One step of weight is about 9 GiB-hours a
+  day, so a miner with less than that rented earns nothing that cycle.
+
+### The renter check
+
+Two receipt schemas are accepted. `cathedral_delivery_receipt_v0`, which the
+feed serves today, says how long rooms ran and earns nothing here.
+`cathedral_delivery_receipt_v1` is the same receipt after the control plane has
+checked who rented. It adds:
+
+| Field | Meaning |
+|---|---|
+| `rooms[].memory_gib` | The room's memory, a whole number of GiB |
+| `left_out.self_rented` | Rooms left out because the miner, or an account tied to the miner, rented them |
+| `left_out.not_paid` | Rooms left out because no money was paid for them: free time, bonus or referral credit |
+
+`rooms` holds only what is left. Both counts must be there, zero included, and
+the signature covers them. The validator cannot see accounts or payments, so it
+takes the control plane's word for this, but it will not pay without it: until
+the feed serves v1 receipts, enforce burns the lane. While both are served for
+one hour, the v1 receipt counts.
+
+Before `enforce`:
+
+1. The control plane finds accounts tied to a miner and serves v1 receipts.
+2. Every validator runs a release that reads v1. Older ones refuse those
+   receipts, which is harmless while they are in shadow.
+3. 24 hours of shadow events show `rate.uids` as expected.
+4. The owner sets the rate.
 
 What stays the same in every mode:
 
@@ -234,29 +285,30 @@ What stays the same in every mode:
 - Shadow leaves the plan, its identity, its evidence digest and the signed
   vector byte-identical to `off`. The cycle event gains `compute_anchor`:
   `mode`, `feed_status` (`OK`, `ERROR`, `DISABLED`), `body_bytes`, and per
-  scored UID `hotkey`, `verified_machines` and `delivered_room_seconds`.
+  scored UID `hotkey`, `verified_machines` and `delivered_room_seconds`. When
+  the feed was read it also has `rate`: `full_lane_gib_seconds`,
+  `receipts_with_renter_check`, and for each UID that would be paid
+  `rented_gib_seconds` and `weight`.
 
 In enforce the plan identity gains `compute_anchor` (`mode`, `units_by_uid`,
-`feed.accepted_digests`, `feed.refused`) and the evidence digest is re-bound
+`full_lane_gib_seconds`, `feed.accepted_digests`, `feed.refused`) and the evidence digest is re-bound
 over it, as the escape lane does. The writer re-checks the anchor units: each
 row must name an approved hotkey with a verified machine and positive
-room-seconds, the vector must be the one those units give, and the plan's mode
+GiB-seconds, the vector must be the one those units give, and the plan's mode
 must be the release's.
 
 Known limits:
 
 - Polaris signs on read from a live database, so two validators reading
-  minutes apart can see different seconds for the newest hours. Shares are
-  relative and the 24 hour window keeps this small; pinning to finalized hours
-  is open.
+  minutes apart can see different seconds for the newest hours. The 24 hour
+  window keeps this small; pinning to finalized hours is open.
 - The feed is one unpaged body capped at 4 MiB (about 175 bytes a room-hour).
   In enforce an oversized body is a feed error and burns the lane. The shadow
   event carries `body_bytes` so the trend is visible before enforce.
 - Telemetry still reports a verified approved machine with no delivery as
   `not_approved` in enforce; it is not a payout ledger.
 
-Enforce is a later release, after 24 hours of shadow events with delivery for
-every UID meant to be paid.
+Enforce is a later release, after the four steps above.
 
 ## Locking out validators on older releases
 

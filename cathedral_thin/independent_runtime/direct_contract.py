@@ -31,10 +31,17 @@ UPTIME_BPS = 10_000
 # constant, like the shares, so every validator on a release applies one rule.
 # "off" never reads the delivery feed. "shadow" reads it and reports what it
 # would pay in the cycle event; the plan and the vector are unchanged.
-# "enforce" splits the compute lane over delivered room-seconds of approved
-# hotkeys with a verified machine, and burns it on a feed error.
+# "enforce" pays approved hotkeys with a verified machine a set rate for rented
+# GiB-seconds, burns what is left of the lane, and burns it all on a feed error.
 COMPUTE_ANCHOR_MODES = frozenset({"off", "shadow", "enforce"})
 COMPUTE_ANCHOR_MODE = "shadow"
+# The set rate: this many rented GiB-seconds in the 24 hour lookback earn the
+# whole compute lane, fewer earn that part of it, and the rest burns. 60,000
+# GiB-hours is 2,500 GiB rented around the clock. PROPOSED, not yet set by the
+# owner. The rate must stay below what a customer pays for the same time, or a
+# miner profits by renting its own machine. It is a share of emission, so it
+# moves with the Alpha price: check it against the price list at each release.
+COMPUTE_FULL_LANE_GIB_SECONDS = 60_000 * 3600
 # The signed delivery feed (AB#319). An operator file may override it with
 # CATHEDRAL_DELIVERY_RECEIPTS_SOURCE; outside validators read this default.
 DELIVERY_FEED_DEFAULT_SOURCE = (
@@ -178,6 +185,33 @@ def _lane_weights(
     return weights
 
 
+def compute_rate_weights(
+    rows: Sequence[tuple[int, int]],
+    uid_hotkeys: Mapping[int, str],
+    full_lane_units: int,
+) -> dict[int, int]:
+    """The compute lane at a set rate: ``full_lane_units`` earn all of it.
+
+    Each UID's weight is its own units at the rate, rounded down, so what one
+    miner earns does not depend on any other until the lane is full. Above
+    that the lane is split by units and each unit earns less; the lane never
+    grows. The caller burns whatever is not paid.
+    """
+
+    if (
+        isinstance(full_lane_units, bool)
+        or not isinstance(full_lane_units, int)
+        or full_lane_units <= 0
+    ):
+        raise DirectValidatorError("compute lane rate is invalid")
+    budget = int(COMPUTE_LANE_SHARE * W)
+    # Validates every row, and is the answer when the lane is full.
+    split = _lane_weights(rows, budget, uid_hotkeys)
+    if sum(units for _uid, units in rows) >= full_lane_units:
+        return split
+    return {uid: units * budget // full_lane_units for uid, units in rows}
+
+
 def gated_split_vector(
     raw_scores: Sequence[tuple[int, int]],
     uid_hotkeys: Mapping[int, str],
@@ -187,6 +221,7 @@ def gated_split_vector(
     escape_uid_hotkeys: Mapping[int, str],
     burn_uid: int,
     uptime_bps: Mapping[int, int] | None = None,
+    compute_full_lane_units: int | None = None,
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """The only vector the direct path signs: two gated lanes and the burn.
 
@@ -199,6 +234,10 @@ def gated_split_vector(
     ``uptime_bps`` (AB#327) scales a compute-lane UID's weight by its uptime
     factor in basis points after the split. What it cuts goes to the burn,
     never to another miner, so one miner's downtime cannot raise another's pay.
+
+    ``compute_full_lane_units`` pays the compute rows at a set rate instead of
+    splitting the lane (see ``compute_rate_weights``). It is None unless the
+    compute anchor is enforced.
     """
 
     if isinstance(burn_uid, bool) or not isinstance(burn_uid, int) or burn_uid < 0:
@@ -230,7 +269,12 @@ def gated_split_vector(
             compute_rows.append((uid, count))
     if any(uid == burn_uid for uid, _units in (*compute_rows, *escape_units)):
         raise DirectValidatorError("the burn UID cannot be paid by a lane")
-    weights = _lane_weights(compute_rows, int(COMPUTE_LANE_SHARE * W), uid_hotkeys)
+    if compute_full_lane_units is None:
+        weights = _lane_weights(compute_rows, int(COMPUTE_LANE_SHARE * W), uid_hotkeys)
+    else:
+        weights = compute_rate_weights(
+            compute_rows, uid_hotkeys, compute_full_lane_units
+        )
     for uid, bps in (uptime_bps or {}).items():
         if (
             isinstance(bps, bool)
@@ -429,6 +473,9 @@ class DirectWeightPlan:
             escape_uid_hotkeys=dict(self.escape_uid_hotkeys),
             burn_uid=self.burn_uid,
             uptime_bps=dict(self.uptime_bps_by_uid),
+            compute_full_lane_units=(
+                COMPUTE_FULL_LANE_GIB_SECONDS if self.compute_anchor_enforced else None
+            ),
         )
 
     def burn_weight(self) -> int:
@@ -475,6 +522,7 @@ class DirectWeightPlan:
         return {
             "mode": self.compute_anchor_mode,
             "units_by_uid": [list(row) for row in self.compute_anchor_units],
+            "full_lane_gib_seconds": COMPUTE_FULL_LANE_GIB_SECONDS,
             "feed": {
                 "accepted_digests": list(self.compute_anchor_accepted_digests),
                 "refused": dict(self.compute_anchor_refused),
@@ -529,6 +577,7 @@ class DirectSubmissionReceipt:
 __all__ = [
     "COMPUTE_ANCHOR_MODE",
     "COMPUTE_ANCHOR_MODES",
+    "COMPUTE_FULL_LANE_GIB_SECONDS",
     "COMPUTE_LANE_SHARE",
     "DELIVERY_FEED_DEFAULT_SOURCE",
     "DIRECT_PLAN_SCHEMA",
@@ -542,6 +591,7 @@ __all__ = [
     "PRIOR_DIRECT_VERSION_KEYS",
     "SUBNET_OWNER_BURN_HOTKEYS",
     "UPTIME_BPS",
+    "compute_rate_weights",
     "escape_blended_vector",
     "gated_split_vector",
     "require_netuid",

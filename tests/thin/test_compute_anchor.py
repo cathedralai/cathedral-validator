@@ -1,9 +1,10 @@
 """Compute anchor (AB#822): pay the compute lane by delivered customer room-seconds.
 
 The release ships in shadow: the delivery feed is read and reported in the
-cycle event, and the plan and the vector stay byte-identical. Enforce splits
-the compute lane over delivered room-seconds of approved hotkeys with a
-verified machine, and burns it when the feed cannot be read.
+cycle event, and the plan and the vector stay byte-identical. Enforce pays
+approved hotkeys with a verified machine a set rate for the GiB-seconds that
+customers rented, burns the rest of the lane, and burns it all when the feed
+cannot be read or does not state who rented.
 """
 
 from __future__ import annotations
@@ -26,8 +27,10 @@ from cathedral_thin.independent_runtime import direct_validator as runtime
 from cathedral_thin.independent_runtime import escape_receipts
 from cathedral_thin.independent_runtime.direct_contract import (
     COMPUTE_LANE_SHARE,
+    COMPUTE_FULL_LANE_GIB_SECONDS,
     DirectValidatorError,
-    _lane_weights,
+    compute_rate_weights,
+    gated_split_vector,
 )
 from cathedral_thin.independent_runtime.direct_writer import STATUS_CONFIRMED
 from cathedral_thin.independent_runtime.escape_receipts import (
@@ -70,6 +73,32 @@ def receipt(hotkey: str, seconds: int, *, start: int = UNTIL - 3600, room: str =
     return signed.make(
         hotkey=hotkey, start=start, rooms=((f"{room}-{hotkey}-{start}", seconds),)
     )
+
+
+def rented(
+    hotkey: str,
+    seconds: int = 3600,
+    *,
+    gib: int = 4,
+    count: int = 1,
+    start: int = UNTIL - 3600,
+    room: str = "r",
+    left_out: dict[str, int] | None = None,
+):
+    """A receipt that states the renter check: ``count`` rooms of ``gib`` each."""
+
+    return signed.make_rented(
+        hotkey=hotkey,
+        start=start,
+        rooms=tuple(
+            (f"{room}{index}-{hotkey}-{start}", seconds, gib) for index in range(count)
+        ),
+        **({} if left_out is None else {"left_out": left_out}),
+    )
+
+
+def at_rate(gib_seconds: int) -> int:
+    return gib_seconds * LANE // COMPUTE_FULL_LANE_GIB_SECONDS
 
 
 def feed_bytes(*receipts: object) -> bytes:
@@ -259,27 +288,164 @@ def test_a_feed_error_in_shadow_changes_nothing(mode) -> None:
 # Enforce --------------------------------------------------------------------
 
 
-def test_enforce_splits_the_compute_lane_by_room_seconds(mode) -> None:
+def test_enforce_pays_a_set_rate_and_burns_the_rest(mode) -> None:
     mode("enforce")
     planned = verified_plan((ONE, 1), (TWO, 3))
     anchored, summary = anchor(
-        planned, reader(receipt(base.MINER_ONE, 3000), receipt(base.MINER_TWO, 1000))
+        planned,
+        reader(rented(base.MINER_ONE, count=300), rented(base.MINER_TWO, count=100)),
     )
-    hotkeys = dict(planned.uid_hotkeys)
-    expected = _lane_weights(((ONE.uid, 3000), (TWO.uid, 1000)), LANE, hotkeys)
-    assert {uid: vector(anchored)[uid] for uid in (ONE.uid, TWO.uid)} == expected
-    assert expected[ONE.uid] > expected[TWO.uid]  # machines no longer decide
-    assert vector(anchored)[base.BURN_UID] == W - LANE
-    assert anchored.compute_anchor_units == ((ONE.uid, 3000), (TWO.uid, 1000))
+    one, two = 300 * 4 * 3600, 100 * 4 * 3600
+    paid = {ONE.uid: at_rate(one), TWO.uid: at_rate(two)}
+    assert {uid: vector(anchored)[uid] for uid in (ONE.uid, TWO.uid)} == paid
+    assert paid[ONE.uid] > paid[TWO.uid] > 0  # machines no longer decide
+    assert vector(anchored)[base.BURN_UID] == W - sum(paid.values()) > W - LANE
+    assert anchored.compute_anchor_units == ((ONE.uid, one), (TWO.uid, two))
     # Machine counts are still what the plan verified.
     assert anchored.raw_scores == planned.raw_scores
     assert anchored.machine_ids_by_uid == planned.machine_ids_by_uid
     bound = anchored.identity()["compute_anchor"]
     assert bound["mode"] == "enforce"
-    assert bound["units_by_uid"] == [[ONE.uid, 3000], [TWO.uid, 1000]]
+    assert bound["units_by_uid"] == [[ONE.uid, one], [TWO.uid, two]]
+    assert bound["full_lane_gib_seconds"] == COMPUTE_FULL_LANE_GIB_SECONDS
     assert len(bound["feed"]["accepted_digests"]) == 2
     assert anchored.evidence_digest != planned.evidence_digest
-    assert summary["units_by_uid"] == [[ONE.uid, 3000], [TWO.uid, 1000]]
+    assert summary["units_by_uid"] == [[ONE.uid, one], [TWO.uid, two]]
+    assert "compute_lane_burned" not in summary
+
+
+def test_one_rented_sandbox_cannot_collect_the_lane(mode) -> None:
+    """The hole this rule closes: one small sandbox, rented for a whole day."""
+
+    mode("enforce")
+    day = [
+        rented(base.MINER_ONE, gib=4, start=SINCE + hour * 3600) for hour in range(24)
+    ]
+    anchored, _summary = anchor(verified_plan((ONE, 1)), reader(*day))
+    paid = vector(anchored)[ONE.uid]
+    assert paid == at_rate(24 * 4 * 3600)
+    assert 0 < paid <= LANE // 600
+
+
+def test_what_one_miner_earns_does_not_depend_on_another(mode) -> None:
+    mode("enforce")
+    mine = rented(base.MINER_ONE, count=50)
+    alone, _ = anchor(verified_plan((ONE, 1), (TWO, 1)), reader(mine))
+    both, _ = anchor(
+        verified_plan((ONE, 1), (TWO, 1)),
+        reader(mine, rented(base.MINER_TWO, count=900)),
+    )
+    assert vector(alone)[ONE.uid] == vector(both)[ONE.uid] == at_rate(50 * 4 * 3600)
+
+
+def test_the_rate_follows_memory_as_the_price_does(mode) -> None:
+    mode("enforce")
+    anchored, _ = anchor(
+        verified_plan((ONE, 1), (TWO, 1)),
+        reader(
+            rented(base.MINER_ONE, gib=24, count=100),
+            rented(base.MINER_TWO, gib=2, count=1200),
+        ),
+    )
+    assert vector(anchored)[ONE.uid] == vector(anchored)[TWO.uid] == at_rate(8_640_000)
+
+
+def test_the_lane_never_grows_past_its_share() -> None:
+    hotkeys = {1: "a", 2: "b"}
+    full = COMPUTE_FULL_LANE_GIB_SECONDS
+    assert compute_rate_weights(((1, full),), hotkeys, full) == {1: LANE}
+    assert compute_rate_weights(((1, full - 1),), hotkeys, full) == {1: LANE - 1}
+    over = compute_rate_weights(((1, 3 * full), (2, full)), hotkeys, full)
+    assert sum(over.values()) == LANE
+    assert abs(over[1] - 3 * over[2]) <= 3
+    assert compute_rate_weights((), hotkeys, full) == {}
+
+
+@pytest.mark.parametrize("rate", [0, -1, True, 1.5, "1"])
+def test_a_rate_that_is_not_a_positive_integer_is_refused(rate) -> None:
+    with pytest.raises(DirectValidatorError, match="rate"):
+        compute_rate_weights(((1, 5),), {1: "a"}, rate)
+
+
+def test_an_uptime_cut_is_burned_under_the_rate() -> None:
+    def split(**kwargs):
+        uids, values = gated_split_vector(
+            ((1, COMPUTE_FULL_LANE_GIB_SECONDS // 2),),
+            {1: "a"},
+            approved_hotkeys=frozenset({"a"}),
+            escape_units=(),
+            escape_uid_hotkeys={},
+            burn_uid=0,
+            compute_full_lane_units=COMPUTE_FULL_LANE_GIB_SECONDS,
+            **kwargs,
+        )
+        return dict(zip(uids, values, strict=True))
+
+    assert split() == {0: W - LANE // 2, 1: LANE // 2}
+    assert split(uptime_bps={1: 5000}) == {0: W - LANE // 4, 1: LANE // 4}
+
+
+def test_receipts_without_the_renter_check_earn_nothing(mode) -> None:
+    """Enforce cannot pay anyone until the control plane signs that check."""
+
+    mode("enforce")
+    anchored, summary = anchor(
+        verified_plan((ONE, 1)), reader(receipt(base.MINER_ONE, 3600))
+    )
+    assert vector(anchored) == {base.BURN_UID: W}
+    assert anchored.compute_anchor_units == ()
+    assert summary["uids"][str(ONE.uid)]["delivered_room_seconds"] == 3600
+    assert summary["compute_lane_burned"] == (
+        "no delivery receipt states the renter check"
+    )
+
+
+def test_a_checked_receipt_pays_when_an_old_one_covers_the_same_hour(mode) -> None:
+    mode("enforce")
+    checked = rented(base.MINER_ONE, count=20)
+
+    def digest(item) -> str:
+        return delivery.verify_delivery_receipt(item, signers=signed.SIGNERS).digest
+
+    first: set[bool] = set()
+    for seconds in range(3600, 3580, -1):
+        old = receipt(base.MINER_ONE, seconds)
+        first.add(digest(old) < digest(checked))
+        anchored, summary = anchor(verified_plan((ONE, 1)), reader(old, checked))
+        assert anchored.compute_anchor_units == ((ONE.uid, 20 * 4 * 3600),)
+        assert summary["refused"] == {"duplicate_window": 1}
+    assert first == {True, False}  # whichever digest sorts first
+
+
+def test_shadow_reports_what_the_rate_would_pay(mode, monkeypatch) -> None:
+    mode("shadow")
+    approve(monkeypatch, base.MINER_ONE)
+    planned = verified_plan((ONE, 1), (TWO, 1))
+    same, summary = anchor(
+        planned,
+        reader(rented(base.MINER_ONE, count=100), rented(base.MINER_TWO, count=100)),
+    )
+    assert same is planned
+    assert summary["rate"] == {
+        "full_lane_gib_seconds": COMPUTE_FULL_LANE_GIB_SECONDS,
+        "receipts_with_renter_check": 2,
+        "uids": {
+            str(ONE.uid): {
+                "rented_gib_seconds": 1_440_000,
+                "weight": at_rate(1_440_000),
+            }
+        },
+    }
+
+
+def test_shadow_shows_when_the_renter_check_is_missing(mode) -> None:
+    mode("shadow")
+    _same, summary = anchor(
+        verified_plan((ONE, 1)), reader(receipt(base.MINER_ONE, 3600))
+    )
+    assert summary["rate"]["receipts_with_renter_check"] == 0
+    assert summary["rate"]["uids"] == {}
+    assert "compute_lane_burned" not in summary
 
 
 def test_enforce_with_zero_delivery_burns_the_lane(mode) -> None:
@@ -314,25 +480,28 @@ def test_an_unapproved_hotkey_with_delivery_gets_zero(mode, monkeypatch) -> None
     approve(monkeypatch, base.MINER_ONE)
     planned = verified_plan((ONE, 1), (TWO, 1))
     anchored, _summary = anchor(
-        planned, reader(receipt(base.MINER_ONE, 100), receipt(base.MINER_TWO, 3600))
+        planned,
+        reader(rented(base.MINER_ONE, count=20), rented(base.MINER_TWO, count=900)),
     )
     assert TWO.uid not in vector(anchored)
-    assert vector(anchored)[ONE.uid] == LANE
-    assert anchored.compute_anchor_units == ((ONE.uid, 100),)
+    assert vector(anchored)[ONE.uid] == at_rate(20 * 4 * 3600)
+    assert anchored.compute_anchor_units == ((ONE.uid, 20 * 4 * 3600),)
 
 
 def test_delivery_without_a_verified_machine_gets_zero(mode) -> None:
     mode("enforce")
     planned = verified_plan((ONE, 1), (TWO, 0))
     anchored, summary = anchor(
-        planned, reader(receipt(base.MINER_ONE, 100), receipt(base.MINER_TWO, 3600))
+        planned,
+        reader(rented(base.MINER_ONE, count=20), rented(base.MINER_TWO, count=900)),
     )
     assert TWO.uid not in vector(anchored)
-    assert vector(anchored)[ONE.uid] == LANE
+    assert anchored.compute_anchor_units == ((ONE.uid, 20 * 4 * 3600),)
+    assert vector(anchored)[ONE.uid] == at_rate(20 * 4 * 3600)
     assert summary["uids"][str(TWO.uid)] == {
         "hotkey": base.MINER_TWO,
         "verified_machines": 0,
-        "delivered_room_seconds": 3600,
+        "delivered_room_seconds": 900 * 3600,
     }
 
 
@@ -388,13 +557,14 @@ def test_a_shadow_read_is_capped_and_keeps_the_writer_reserve(mode) -> None:
 def test_the_writer_signs_an_enforce_plan(tmp_path, monkeypatch, mode) -> None:
     mode("enforce")
     anchored, _summary = anchor(
-        verified_plan((ONE, 1)), reader(receipt(base.MINER_ONE, 900))
+        verified_plan((ONE, 1)), reader(rented(base.MINER_ONE, 900, count=80))
     )
+    assert vector(anchored)[ONE.uid] > 0
     instance, subtensor, _ = base.writer(tmp_path, monkeypatch, planned=anchored)
     assert base.submit_before_deadline(instance, anchored).status == STATUS_CONFIRMED
     state = json.loads(instance.state_path.read_text(encoding="ascii"))
     assert state["last_attempt"]["identity"]["compute_anchor"]["units_by_uid"] == [
-        [ONE.uid, 900]
+        [ONE.uid, 80 * 4 * 900]
     ]
     assert subtensor.substrate.submit_calls == 1
 
@@ -411,7 +581,7 @@ def test_the_writer_signs_an_enforce_plan(tmp_path, monkeypatch, mode) -> None:
             raw_scores=((19, 1), (20, 0)),
             compute_anchor_units=((19, 900), (20, 900)),
         ),
-        # Not whole positive room-seconds.
+        # Not whole positive GiB-seconds.
         lambda plan: replace(plan, compute_anchor_units=((19, 0),)),
         # An enforce release never signs a machine-count plan.
         lambda plan: replace(plan, compute_anchor_mode="off", compute_anchor_units=()),
@@ -423,7 +593,7 @@ def test_the_writer_refuses_mismatched_anchor_units(
     mode("enforce")
     anchored, _summary = anchor(
         verified_plan((ONE, 1), (TWO, 1)),
-        reader(receipt(base.MINER_ONE, 900), receipt(base.MINER_TWO, 300)),
+        reader(rented(base.MINER_ONE, count=90), rented(base.MINER_TWO, count=30)),
     )
     tampered = tamper(anchored)
     instance, subtensor, _ = base.writer(tmp_path, monkeypatch, planned=tampered)
@@ -432,10 +602,35 @@ def test_the_writer_refuses_mismatched_anchor_units(
     assert subtensor.substrate.submit_calls == 0
 
 
+def test_the_writer_refuses_a_plan_that_splits_the_whole_lane(
+    tmp_path, monkeypatch, mode
+) -> None:
+    """The old rule: one small rental, and all of the compute lane for it."""
+
+    mode("enforce")
+    anchored, _summary = anchor(
+        verified_plan((ONE, 1)), reader(rented(base.MINER_ONE, count=20))
+    )
+    old_uids, old_weights = gated_split_vector(
+        anchored.compute_anchor_units,
+        dict(anchored.uid_hotkeys),
+        approved_hotkeys=approved_miners.APPROVED_COMPUTE_HOTKEYS,
+        escape_units=(),
+        escape_uid_hotkeys={},
+        burn_uid=base.BURN_UID,
+    )
+    assert dict(zip(old_uids, old_weights, strict=True))[ONE.uid] == LANE
+    greedy = replace(anchored, wire_uids=old_uids, wire_weights=old_weights)
+    instance, subtensor, _ = base.writer(tmp_path, monkeypatch, planned=greedy)
+    with pytest.raises(DirectValidatorError):
+        base.submit_before_deadline(instance, greedy)
+    assert subtensor.substrate.submit_calls == 0
+
+
 def test_a_shadow_release_refuses_an_enforce_plan(tmp_path, monkeypatch, mode) -> None:
     mode("enforce")
     anchored, _summary = anchor(
-        verified_plan((ONE, 1)), reader(receipt(base.MINER_ONE, 900))
+        verified_plan((ONE, 1)), reader(rented(base.MINER_ONE, count=20))
     )
     mode("shadow")
     instance, subtensor, _ = base.writer(tmp_path, monkeypatch, planned=anchored)
@@ -527,6 +722,21 @@ def test_a_feed_error_burns_the_lane_in_an_enforce_cycle_only(
         [base.BURN_UID],
         [W],
     )
+
+
+def test_an_enforce_cycle_without_the_renter_check_says_why_it_burned(
+    monkeypatch, mode
+) -> None:
+    monkeypatch.setattr(
+        runtime, "read_anchor_delivery", reader(receipt(base.MINER_ONE, 3600))
+    )
+    mode("enforce")
+    event, _plan = run_cycle(monkeypatch)
+    assert event["compute_lane"] == {
+        "status": "BURNED_UNPROVEN",
+        "reason": "no delivery receipt states the renter check",
+    }
+    assert (event["wire_uids"], event["wire_weights"]) == ([base.BURN_UID], [W])
 
 
 def test_a_slow_delivery_feed_does_not_starve_the_escape_read(
