@@ -1,9 +1,9 @@
 """The gated weight split: approved compute lane, escape lane, burn.
 
-Owner decision of 12 Nov 2026. Only hotkeys on the release's approved list
-earn compute weight (10 percent of the vector), escape breakers share 10
-percent, and everything else goes to the subnet owner hotkey, which the chain
-burns. A lane with no recipient is burned, never redistributed.
+Owner decision of 12 Nov 2026, shares raised 29 Dec 2026. Only hotkeys on the
+release's approved list earn compute weight (30 percent of the vector), escape
+breakers share 30 percent, and everything else goes to the subnet owner
+hotkey, which the chain burns. A lane with no recipient is burned, never redistributed.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import hashlib
 import json
 import random
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -52,7 +53,11 @@ from cathedral_thin.independent_runtime.telemetry import (
 )
 
 REPO = Path(__file__).resolve().parents[2]
-LANE = 6553  # 10 percent of 65535, floored
+# One lane's integer budget: the owner-set share of 65535, floored.
+LANE = int(COMPUTE_LANE_SHARE * W)
+# A lane split 2:1 by units, largest remainder first.
+LANE_ONE_THIRD = round(Fraction(LANE, 3))
+LANE_TWO_THIRDS = LANE - LANE_ONE_THIRD
 BURN_UID = base.BURN_UID
 
 
@@ -103,9 +108,11 @@ def verified_plan(*counts: tuple[base.ServingAxon, int]):
 
 
 def test_the_shares_and_the_burn_pin_are_what_the_owner_set() -> None:
-    assert COMPUTE_LANE_SHARE * 10 == 1
-    assert ESCAPE_LANE_SHARE * 10 == 1
-    assert int(COMPUTE_LANE_SHARE * W) == int(ESCAPE_LANE_SHARE * W) == LANE
+    # The exact owner-set values: 30 percent each, 19660 of 65535 floored.
+    assert COMPUTE_LANE_SHARE == Fraction(3, 10)
+    assert ESCAPE_LANE_SHARE == Fraction(3, 10)
+    assert int(COMPUTE_LANE_SHARE * W) == int(ESCAPE_LANE_SHARE * W) == LANE == 19660
+    assert W - 2 * LANE == 26215
     assert (
         SUBNET_OWNER_BURN_HOTKEYS[NETUID]
         == "5FQsFkui1UvS7S7Sf3JAqN9FPCR7RmufSEZTGuVPPN5EDmsN"
@@ -216,7 +223,10 @@ def test_an_unlisted_verified_machine_gets_zero_compute_weight() -> None:
     assert planned.raw_scores == ((19, 3), (20, 1))
     assert (planned.wire_uids, planned.wire_weights) == ((BURN_UID,), (W,))
     assert planned.identity()["burn_weight"] == W
-    assert planned.identity()["compute_lane"] == {"share": "1/10", "approved_uids": []}
+    assert planned.identity()["compute_lane"] == {
+        "share": str(COMPUTE_LANE_SHARE),
+        "approved_uids": [],
+    }
 
 
 def test_listed_hotkeys_share_exactly_the_compute_share(
@@ -230,8 +240,8 @@ def test_listed_hotkeys_share_exactly_the_compute_share(
     )
 
     weights = dict(zip(planned.wire_uids, planned.wire_weights, strict=True))
-    # 6553 split 2:1 by verified machine count; the unlisted five earn nothing.
-    assert weights == {BURN_UID: W - LANE, 19: 4369, 20: 2184}
+    # The lane split 2:1 by verified machine count; the unlisted five earn nothing.
+    assert weights == {BURN_UID: W - LANE, 19: LANE_TWO_THIRDS, 20: LANE_ONE_THIRD}
     assert weights[19] + weights[20] == LANE
     assert planned.identity()["compute_lane"]["approved_uids"] == [19, 20]
 
@@ -244,7 +254,7 @@ def test_escape_recipients_share_exactly_the_escape_share() -> None:
         escape_hotkeys={30: "5BreakerA", 31: "5BreakerB"},
     )
 
-    assert weights == {BURN_UID: W - LANE, 30: 4369, 31: 2184}
+    assert weights == {BURN_UID: W - LANE, 30: LANE_TWO_THIRDS, 31: LANE_ONE_THIRD}
     assert weights[30] + weights[31] == LANE
 
 
@@ -258,18 +268,18 @@ def test_with_no_approved_machine_the_compute_share_is_burned_not_moved() -> Non
         escape_hotkeys={30: "5Breaker"},
     )
 
-    # The escape lane keeps its own 10 percent and gains nothing.
+    # The escape lane keeps its own share and gains nothing.
     assert weights == {BURN_UID: W - LANE, 30: LANE}
 
 
 def test_with_no_escape_recipient_the_escape_share_is_burned_not_moved() -> None:
     weights = split([(19, 1)], {19: "5Approved"}, approved={"5Approved"})
 
-    # The compute lane keeps its own 10 percent and gains nothing.
+    # The compute lane keeps its own share and gains nothing.
     assert weights == {BURN_UID: W - LANE, 19: LANE}
 
 
-def test_both_lanes_paid_burn_the_remaining_eighty_percent() -> None:
+def test_both_lanes_paid_burn_the_remaining_forty_percent() -> None:
     weights = split(
         [(19, 1)],
         {19: "5Approved"},
@@ -280,7 +290,9 @@ def test_both_lanes_paid_burn_the_remaining_eighty_percent() -> None:
 
     # An approved miner that also broke a room is paid from both lanes.
     assert weights == {BURN_UID: W - 2 * LANE, 19: 2 * LANE}
-    assert 0.80 <= weights[BURN_UID] / W < 0.801
+    burn_share = 1 - COMPUTE_LANE_SHARE - ESCAPE_LANE_SHARE
+    assert burn_share == Fraction(2, 5)
+    assert burn_share <= Fraction(weights[BURN_UID], W) < burn_share + Fraction(1, 1000)
 
 
 def test_the_burn_uid_is_never_paid_by_a_lane_and_is_never_dropped() -> None:
@@ -337,7 +349,7 @@ def test_the_outside_operator_earns_nothing_and_the_vector_burns() -> None:
         approved={hotkeys[uid] for uid, _count in ours},
     )
     assert set(weights) == {BURN_UID, 240, 241, 242}
-    assert 0.80 <= weights[BURN_UID] / W <= 1.0
+    assert weights[BURN_UID] == W - LANE
     assert weights[240] + weights[241] + weights[242] == LANE
 
 
@@ -430,7 +442,7 @@ def test_a_blocked_round_burns_the_compute_lane_and_still_pays_escape() -> None:
         planned,
         escape_units=((30, 1),),
         escape_uid_hotkeys=((30, "5Breaker"),),
-        escape_fraction="1/10",
+        escape_fraction=str(ESCAPE_LANE_SHARE),
     )
     assert paid.expected_vector() == ((BURN_UID, 30), (W - LANE, LANE))
 
@@ -541,8 +553,11 @@ def test_the_writer_signs_when_a_paid_share_rounds_to_zero(
     tmp_path: Path, monkeypatch, approved_compute_hotkeys
 ) -> None:
     approved_compute_hotkeys(base.MINER_ONE, base.MINER_TWO)
-    planned = verified_plan((base.MINER_ONE_AXON, 20000), (base.MINER_TWO_AXON, 1))
-    # The second approved miner's share is below one unit, so it is not on the wire.
+    # Against more than two lanes of machines, one machine's share is below one
+    # unit and loses the largest-remainder unit too, so it is not on the wire.
+    planned = verified_plan(
+        (base.MINER_ONE_AXON, 2 * LANE + 1), (base.MINER_TWO_AXON, 1)
+    )
     assert planned.wire_uids == (BURN_UID, base.MINER_ONE_AXON.uid)
     assert planned.wire_weights == (W - LANE, LANE)
     instance, _subtensor, _planned = base.writer(tmp_path, monkeypatch, planned=planned)

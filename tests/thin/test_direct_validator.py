@@ -8,6 +8,7 @@ import socket
 import stat
 from contextlib import contextmanager
 from dataclasses import replace
+from fractions import Fraction
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,6 +36,7 @@ from cathedral_thin.independent_runtime import failed_write_recovery as record_c
 from cathedral_thin.independent_runtime import qvl as qvl_runtime
 from cathedral_thin.independent_runtime.axon import ServingAxon
 from cathedral_thin.independent_runtime.direct_contract import (
+    COMPUTE_LANE_SHARE,
     DIRECT_VERSION_KEY,
     DirectSubmissionReceipt,
     DirectValidatorError,
@@ -87,6 +89,15 @@ REPORTED_HASH = "0x" + "9" * 64
 # The pinned SN94 subnet owner hotkey: the burn destination, at UID 0 here.
 BURN_HOTKEY = SUBNET_OWNER_BURN_HOTKEYS[NETUID]
 BURN_UID = 9
+# The compute lane's integer budget: the owner-set share of 65535, floored.
+# Derived, so a share change moves every expected vector below with it.
+LANE = int(COMPUTE_LANE_SHARE * W)
+# The lane split 2:1 and 1:1 by units, largest remainder first; in a tie the
+# extra unit goes to the first row.
+LANE_ONE_THIRD = round(Fraction(LANE, 3))
+LANE_TWO_THIRDS = LANE - LANE_ONE_THIRD
+LANE_HALF_FIRST = (LANE + 1) // 2
+LANE_HALF_SECOND = LANE // 2
 MINER_ONE_AXON = ServingAxon(19, MINER_ONE, "1.1.1.1", 8081)
 MINER_TWO_AXON = ServingAxon(20, MINER_TWO, "8.8.8.8", 8081)
 _Q32 = 1 << 32
@@ -463,13 +474,13 @@ def test_plan_counts_unique_verified_machines_per_uid_and_burns_the_rest() -> No
         (19, ("machine-19-1", "machine-19-2")),
         (20, ("machine-20-3",)),
     )
-    # The compute lane is 6553 of 65535, split 2:1; the rest is burned.
+    # The compute lane is split 2:1; the rest is burned.
     assert planned.wire_uids == (BURN_UID, 19, 20)
-    assert planned.wire_weights == (58982, 4369, 2184)
+    assert planned.wire_weights == (W - LANE, LANE_TWO_THIRDS, LANE_ONE_THIRD)
     assert sum(planned.wire_weights) == W
     assert planned.identity()["burn_uid"] == BURN_UID
     assert planned.identity()["burn_hotkey"] == BURN_HOTKEY
-    assert planned.identity()["burn_weight"] == 58982
+    assert planned.identity()["burn_weight"] == W - LANE
     assert planned.qvl_digest == qvl_runtime.DIRECT_VALIDATOR_QVL_DIGEST
     assert planned.identity()["qvl_digest"] == qvl_runtime.DIRECT_VALIDATOR_QVL_DIGEST
 
@@ -487,7 +498,7 @@ def test_plan_tie_break_and_duplicate_zeroing_are_deterministic() -> None:
 
     assert planned.raw_scores == ((19, 1), (20, 1))
     assert planned.wire_uids == (BURN_UID, 19, 20)
-    assert planned.wire_weights == (58982, 3277, 3276)
+    assert planned.wire_weights == (W - LANE, LANE_HALF_FIRST, LANE_HALF_SECOND)
 
 
 def test_phase_latency_is_evidence_only_and_never_changes_score() -> None:
@@ -509,7 +520,7 @@ def test_phase_latency_is_evidence_only_and_never_changes_score() -> None:
 
     assert slow_plan.raw_scores == fast_plan.raw_scores == ((19, 1),)
     assert slow_plan.wire_uids == fast_plan.wire_uids == (BURN_UID, 19)
-    assert slow_plan.wire_weights == fast_plan.wire_weights == (58982, 6553)
+    assert slow_plan.wire_weights == fast_plan.wire_weights == (W - LANE, LANE)
 
 
 def test_evidence_summary_is_fixed_shape_deterministic_and_bounded() -> None:
@@ -606,7 +617,7 @@ def test_legacy_singleton_fleet_earns_zero_without_blocking_other_miners() -> No
 
     assert planned.raw_scores == ((19, 0), (20, 1))
     assert planned.wire_uids == (BURN_UID, 20)
-    assert planned.wire_weights == (58982, 6553)
+    assert planned.wire_weights == (W - LANE, LANE)
 
 
 def test_qvl_infrastructure_failure_burns_the_lane_instead_of_redistributing() -> None:
@@ -1240,9 +1251,13 @@ def test_multi_uid_writer_persists_exact_intent_and_confirms_three_heads(
     assert state["pending"] is None
     assert state["last_attempt"]["identity"]["raw_scores"] == [[19, 2], [20, 1]]
     assert state["last_attempt"]["intent"]["kwargs"]["dests"] == [BURN_UID, 19, 20]
-    assert state["last_attempt"]["intent"]["kwargs"]["weights"] == [58982, 4369, 2184]
+    assert state["last_attempt"]["intent"]["kwargs"]["weights"] == [
+        W - LANE,
+        LANE_TWO_THIRDS,
+        LANE_ONE_THIRD,
+    ]
     assert state["last_attempt"]["identity"]["burn_uid"] == BURN_UID
-    assert state["last_attempt"]["identity"]["burn_weight"] == 58982
+    assert state["last_attempt"]["identity"]["burn_weight"] == W - LANE
     assert state["last_attempt"]["intent"]["eligibility"]["weights_rate_limit"] == 20
     assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
 
@@ -1258,19 +1273,21 @@ def test_writer_confirms_subtensor_max_upscaled_tied_weights(
             machine_row("2", uid=20, hotkey=MINER_TWO),
         ),
     )
-    assert planned.wire_weights == (58_982, 3_277, 3_276)
-    assert pallet_storage_weights(planned.wire_weights) == [65_535, 3_641, 3_640]
+    # Exact wire values: 30 percent of 65535 is 19660, halved; the rest burns.
+    assert planned.wire_weights == (45_875, 9_830, 9_830)
+    assert planned.wire_weights == (W - LANE, LANE_HALF_FIRST, LANE_HALF_SECOND)
+    assert pallet_storage_weights(planned.wire_weights) == [65_535, 14_043, 14_043]
     instance, subtensor, _planned = writer(tmp_path, monkeypatch, planned=planned)
 
     receipt = submit_before_deadline(instance, planned)
 
     assert receipt.status == STATUS_CONFIRMED
-    assert subtensor.substrate.expected_weights == [58_982, 3_277, 3_276]
+    assert subtensor.substrate.expected_weights == [45_875, 9_830, 9_830]
     state = json.loads(instance.state_path.read_text(encoding="ascii"))
     assert state["last_attempt"]["intent"]["kwargs"]["weights"] == [
-        58_982,
-        3_277,
-        3_276,
+        45_875,
+        9_830,
+        9_830,
     ]
 
 
@@ -1467,7 +1484,7 @@ def test_legacy_max_weights_limit_storage_does_not_refuse(
     # u16::MAX, so a legacy stored value must neither refuse this burn-heavy
     # vector nor even be read.
     instance, subtensor, planned = writer(tmp_path, monkeypatch)
-    assert planned.wire_weights == (58982, 6553)
+    assert planned.wire_weights == (W - LANE, LANE)
     subtensor.stored_max_weight_limit = 1_000 / W
 
     receipt = submit_before_deadline(instance, planned)
@@ -2700,7 +2717,7 @@ def test_cycle_scores_every_discovered_serving_miner(monkeypatch) -> None:
     assert result["status"] == STATUS_CONFIRMED
     assert result["raw_scores"] == [[19, 1], [20, 1]]
     assert result["wire_uids"] == [BURN_UID, 19, 20]
-    assert result["wire_weights"] == [58982, 3277, 3276]
+    assert result["wire_weights"] == [W - LANE, LANE_HALF_FIRST, LANE_HALF_SECOND]
     assert set(result["evidence_summary"]) == {"phase_timings_ms", "exclusions"}
     assert submitted[0].raw_scores == ((19, 1), (20, 1))
 

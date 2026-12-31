@@ -177,8 +177,8 @@ def compare_event_to_row(
 
     ``rows`` is ``(uid, hotkey at that block, stored weight)``. Listed miners
     and the burn are compared exactly: the pallet upscales each value against
-    the vector maximum, and the burn (at least 8/10 since #338) is that
-    maximum. Escape breakers that serve no axon are on the wire but not in the
+    the vector maximum, which is the burn (at least 4/10) or a listed miner,
+    never an unlisted breaker (at most 3/10). Escape breakers that serve no axon are on the wire but not in the
     event; their stored total is checked against what the event leaves over,
     within one unit per row of rounding.
     """

@@ -7,13 +7,15 @@ Now only approved miners are paid for compute.
 
 ## The split
 
-Every cycle the validator signs one vector of 65535 units:
+Every cycle the validator signs one vector of 65535 units. Both lane shares
+were 10 percent from 12 November 2026; the owner raised them to 30 percent
+each on 29 December 2026.
 
 | Share | Goes to | Divided by |
 |---|---|---|
-| 10 percent (6553) | Approved miner hotkeys with at least one verified machine | Count of distinct verified machines |
-| 10 percent (6553) | Verified escape room breakers | Count of verified breaks |
-| The rest (80 percent or more) | The subnet owner hotkey | Burned by the chain |
+| 30 percent (19660) | Approved miner hotkeys with at least one verified machine | Count of distinct verified machines |
+| 30 percent (19660) | Verified escape room breakers | Count of verified breaks |
+| The rest (40 percent or more) | The subnet owner hotkey | Burned by the chain |
 
 Rules:
 
@@ -34,7 +36,7 @@ Rules:
   variable or host file changes them. The escape lane is on by default with
   the public receipt feed; an operator can turn it off per host
   ([Escape payout rollout](ESCAPE-PAYOUT-ROLLOUT.md)). While it is off, or its
-  feed is unreadable, its 10 percent is burned.
+  feed is unreadable, its 30 percent is burned.
 
 ## A cycle always writes
 

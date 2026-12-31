@@ -611,7 +611,7 @@ def test_commit_journals_the_exact_commit_before_broadcast_and_proves_it_stored(
     [call] = encryptor.calls
     assert call == {
         "uids": [base.BURN_UID, 19, 20],
-        "weights": [58982, 4369, 2184],
+        "weights": [W - base.LANE, base.LANE_TWO_THIRDS, base.LANE_ONE_THIRD],
         "version_key": 10005001,
         "last_epoch_block": LAST_EPOCH_BLOCK,
         "pending_epoch_at": 0,
@@ -641,7 +641,11 @@ def test_commit_journals_the_exact_commit_before_broadcast_and_proves_it_stored(
     assert document["first_reveal_block"] == NEXT_FIRE
     assert document["next_epoch_block"] == NEXT_FIRE
     assert document["expected_reveal_round"] == expected_round()
-    assert pending["intent"]["kwargs"]["weights"] == [58982, 4369, 2184]
+    assert pending["intent"]["kwargs"]["weights"] == [
+        W - base.LANE,
+        base.LANE_TWO_THIRDS,
+        base.LANE_ONE_THIRD,
+    ]
     state = journal(instance)
     assert state["pending"] is None
     last = state["last_attempt"]
@@ -1645,8 +1649,8 @@ def test_a_commit_keeps_its_round_and_the_proven_reveal_publishes_it(
     assert event["observed_at"] == round_observed_at
     assert event["anchor"]["block_number"] == observed.block_number
     assert [miner["uid"] for miner in event["miners"]] == [base.MINER_ONE_AXON.uid]
-    assert event["miners"][0]["weight_u16"] == 6553
-    assert event["burn_weight"] == 58982
+    assert event["miners"][0]["weight_u16"] == base.LANE
+    assert event["burn_weight"] == W - base.LANE
     assert not pending.path.exists()
     assert len(spool.path.read_text().splitlines()) == 1
 

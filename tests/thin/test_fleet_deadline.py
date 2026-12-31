@@ -39,10 +39,12 @@ from cathedral_thin.independent.constants import (
     CANARY_HOTKEY,
     MULTICOMPUTE_FLEET_CAP,
     NETUID,
+    W,
 )
 from cathedral_thin.independent_runtime import direct_validator, fleet_score
 from cathedral_thin.independent_runtime.axon import ServingAxon
 from cathedral_thin.independent_runtime.direct_contract import (
+    COMPUTE_LANE_SHARE,
     FinalizedMetagraphSnapshot,
 )
 from cathedral_thin.independent_runtime.errors import QuoteVerifyError
@@ -377,9 +379,11 @@ def test_truncated_uid_is_paid_for_its_eight_machines_in_the_direct_plan(
     assert len(set(paid_machine_ids)) == 8
     assert plan.raw_scores == ((BOB_AXON.uid, 8),)
     assert plan.machine_ids_by_uid == ((BOB_AXON.uid, tuple(paid_machine_ids)),)
-    # The compute lane is 6553 of 65535; the rest goes to the burn UID.
+    # The compute lane is its owner-set share of 65535, floored; the rest
+    # goes to the burn UID.
+    lane = int(COMPUTE_LANE_SHARE * W)
     assert plan.wire_uids == (BOB_AXON.uid, 9)
-    assert plan.wire_weights == (6553, 58982)
+    assert plan.wire_weights == (lane, W - lane)
     # Telemetry which dashboards read: the truncated fleet is no longer a
     # failed fleet, and its 24 unpaid rows are excluded machine rows.
     summary = direct_validator._evidence_cycle_summary(snapshot, result, plan)

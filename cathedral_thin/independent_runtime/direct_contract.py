@@ -16,13 +16,14 @@ from .testnet import TESTNET_NETUID
 
 DIRECT_PLAN_SCHEMA = "cathedral_direct_validator_plan_v1"
 
-# The owner set both shares on 12 Nov 2026: about 10 percent of the weight
-# vector to the approved-miner compute lane, about 10 percent to the escape
-# room lane, and the rest burned. A lane with no eligible recipient in a cycle
+# The owner set both shares on 12 Nov 2026 at about 10 percent each, and raised
+# them on 29 Dec 2026: about 30 percent of the weight vector to the
+# approved-miner compute lane, about 30 percent to the escape room lane, and
+# the rest burned. A lane with no eligible recipient in a cycle
 # is burned too; its share never moves to the other lane or to an unlisted
 # miner.
-COMPUTE_LANE_SHARE = Fraction(1, 10)
-ESCAPE_LANE_SHARE = Fraction(1, 10)
+COMPUTE_LANE_SHARE = Fraction(3, 10)
+ESCAPE_LANE_SHARE = Fraction(3, 10)
 # Uptime factors (AB#327) are basis points; a full factor is never listed.
 UPTIME_BPS = 10_000
 

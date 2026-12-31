@@ -54,6 +54,7 @@ from cathedral_thin.independent_runtime import qvl as qvl_runtime
 from cathedral_thin.independent_runtime import updater
 from cathedral_thin.independent_runtime.axon import AXON_SKIP_REASONS, ServingAxon
 from cathedral_thin.independent_runtime.direct_contract import (
+    COMPUTE_LANE_SHARE,
     DirectSubmissionReceipt,
     DirectValidatorError,
     DirectWeightPlan,
@@ -123,7 +124,7 @@ MINER = ServingAxon(19, Keypair.create_from_uri("//Bob").ss58_address, "1.1.1.1"
 BURN_HOTKEY = SUBNET_OWNER_BURN_HOTKEYS[NETUID]
 BURN_UID = 9
 WIRE_UIDS = [BURN_UID, MINER.uid]
-WIRE_WEIGHTS = [58982, 6553]
+WIRE_WEIGHTS = [W - int(COMPUTE_LANE_SHARE * W), int(COMPUTE_LANE_SHARE * W)]
 ANCHOR = 100
 FRESH = ANCHOR + 1
 INCLUSION = ANCHOR + 2

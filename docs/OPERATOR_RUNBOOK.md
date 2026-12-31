@@ -338,7 +338,7 @@ env file) and restart. The startup line then shows `mode_override` and
 
 On by default (AB#830): with no escape lines in `direct.env` the validator
 reads the public receipt feed `https://api.polaris.computer/v1/escape/receipts/published`
-and pays verified breakers the fixed 10 percent
+and pays verified breakers the fixed 30 percent
 ([Gated compute](GATED_COMPUTE.md)). Any line you set wins over the default.
 To opt out, set `CATHEDRAL_ESCAPE_WEIGHT_FRACTION=0` and restart; the escape
 share is then burned. An unreadable feed never stops the write: that cycle
